@@ -5,7 +5,7 @@ import { initializeIncident } from './incidents'
 import { TIME_SCALE } from './constants'
 import { buildGeo, retireAtTerminal } from './engine'
 import { createSignalSystem, syncSignalSystem } from './signals'
-import { beginTurnback, createTurnbackFacilities } from './turnbacks'
+import { createTurnbackFacilities } from './turnbacks'
 import { assignServicePlan } from './servicePlan'
 import type { GameState } from './types'
 
@@ -132,13 +132,8 @@ export function loadGame(): GameState | null {
       train.scheduledShortTurn ??= false
       train.servicePlan ??= null
       const atTerminal = !line.loop && (train.stopIdx === 0 || train.stopIdx === line.stations.length - 1)
-      if (atTerminal && train.state === 'turnback' && train.turnbackPhase !== 'terminal') {
-        // 已进入旧终点存放线的列车回库整备，仍占站台的列车改为站台换端。
-        if (train.turnbackPhase === 'platform' || train.turnbackPhase === 'entering') {
-          beginTurnback(s, train, train.stopIdx, true)
-        } else {
-          retireAtTerminal(s, train)
-        }
+      if (atTerminal && (train.turnbackPhase === 'terminal' || (train.state === 'turnback' && train.turnbackAt === null))) {
+        retireAtTerminal(s, train)
       }
       if (!train.servicePlan && !train.toDepot) {
         assignServicePlan(s, train, train.stopIdx, s.clock, line.loop ? 'loop' : train.scheduledShortTurn ? 'short' : 'full')

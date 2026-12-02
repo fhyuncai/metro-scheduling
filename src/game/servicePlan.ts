@@ -1,4 +1,4 @@
-import { ACCEL, BASE_DWELL, DECEL, DEPOT_APPROACH, INTERCHANGE_DWELL, MAX_SUBSTEP, TERMINUS_DWELL, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
+import { ACCEL, BASE_DWELL, DECEL, DEPOT_APPROACH, INTERCHANGE_DWELL, MAX_SUBSTEP, TERMINUS_DWELL, TIME_SCALE, TRAIN_MOVE_SCALE, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
 import { stationStopPosition } from './geometry'
 import { defaultPeakTurnbackStation } from './infrastructure'
 import { effectiveDepotHeadwayMin } from './scenarios'
@@ -48,18 +48,159 @@ export function sectionHeadwayMin(s: GameState, stationIdx: number, dir: Dir): n
   return 1 / frequency
 }
 
-export function selectScheduledTurnback(s: GameState, depotId: DepotId): number | null {
+// 存放线从清客结束、进路办理起占用，到出线进路走完释放。
+// 清客 30 + 进线 20 + 换端 60 + 出线 20 = 130 游戏秒（相对到达）。
+export const SIDING_HOLD_SECONDS = TURNBACK_ROUTE_SECONDS + TURNBACK_CHANGE_SECONDS + TURNBACK_ROUTE_SECONDS
+export const SIDING_RELEASE_AFTER_ARRIVAL = TURNBACK_CLEAR_SECONDS + SIDING_HOLD_SECONDS
+// 驶入存放线后，planTurnbackDeparture 把站台发车定在 110 游戏秒后（换端、出线、再停站）。
+export const RETURN_DEPARTURE_AFTER_ENTER_SECONDS = 110
+
+export function depotApproachDistance(s: GameState, depotId: DepotId): number {
+  const origin = s.depots[depotId].stationIdx
+  const dir: Dir = depotId
+  const spawn = depotId === 0
+    ? -DEPOT_APPROACH
+    : s.line!.loop
+      ? s.geo!.km[origin] + DEPOT_APPROACH
+      : s.geo!.total + DEPOT_APPROACH
+  return Math.abs(spawn - stationStopPosition(s, origin, dir))
+}
+
+export function sectionRunDistance(s: GameState, fromIdx: number, toIdx: number, dir: Dir): number {
+  let distance = Math.abs(stationStopPosition(s, toIdx, dir) - stationStopPosition(s, fromIdx, dir))
+  if (s.line!.loop && Math.abs(toIdx - fromIdx) > 1) distance = s.geo!.total - distance
+  return distance
+}
+
+export function predictStationArrival(
+  s: GameState,
+  fromIdx: number,
+  dir: Dir,
+  departureAt: number,
+  toIdx: number,
+): number {
+  const n = s.stations.length
+  let at = departureAt
+  let prev = fromIdx
+  for (let guard = 0; guard < n; guard++) {
+    if (prev === toIdx) return at
+    const next = (prev + (dir === 0 ? 1 : -1) + n) % n
+    at += plannedRunSeconds(s, sectionRunDistance(s, prev, next, dir))
+    if (next === toIdx) return at
+    at += stationDwellSeconds(s, next)
+    prev = next
+  }
+  return at
+}
+
+// 与 plannedRunSeconds 同一套积分。elapsed 为游戏秒，返回已走行程和此刻速度。
+export function integrateRunProgress(
+  cruise: number,
+  distance: number,
+  elapsedGameSeconds: number,
+): { covered: number; speed: number } {
+  let remaining = Math.max(0, distance)
+  let speed = 0
+  let elapsed = 0
+  const limitTime = Math.max(0, elapsedGameSeconds) / TIME_SCALE
+  while (remaining > 0.6 && elapsed + 1e-9 < limitTime && elapsed < 7200) {
+    const limit = Math.min(cruise, Math.sqrt((2 * DECEL) / TRAIN_MOVE_SCALE * remaining))
+    speed = speed < limit ? Math.min(limit, speed + ACCEL * MAX_SUBSTEP) : Math.max(limit, speed - DECEL * MAX_SUBSTEP)
+    const step = Math.min(MAX_SUBSTEP, limitTime - elapsed)
+    remaining -= speed * step * TRAIN_MOVE_SCALE
+    elapsed += step
+  }
+  if (remaining <= 0.6) return { covered: distance, speed: 0 }
+  return { covered: Math.max(0, distance - remaining), speed }
+}
+
+function readyGameClock(s: GameState, realReady: number): number {
+  return s.clock + (realReady - s.time) * TIME_SCALE
+}
+
+// 存放线下次可以办理进线的游戏时钟。已经过去则小于当前时刻。
+export function turnbackSidingFreeAt(s: GameState, stationIdx: number): number {
+  const spans: { needAt: number; hold: number }[] = []
+  for (const train of s.trains) {
+    if (train.state === 'out' || train.toDepot) continue
+    if (train.scheduledShortTurn && train.turnbackAt === stationIdx && train.turnbackPhase == null) {
+      const arrival = plannedArrivalAt(train, stationIdx)
+      if (arrival === null) continue
+      spans.push({ needAt: arrival + TURNBACK_CLEAR_SECONDS, hold: SIDING_HOLD_SECONDS })
+      continue
+    }
+    if (train.turnbackAt !== stationIdx && train.stopIdx !== stationIdx) continue
+    if (train.turnbackPhase === 'platform') {
+      spans.push({ needAt: readyGameClock(s, train.turnbackReadyAt), hold: SIDING_HOLD_SECONDS })
+    } else if (train.turnbackPhase === 'entering') {
+      const enterAt = readyGameClock(s, train.turnbackReadyAt)
+      spans.push({ needAt: enterAt - TURNBACK_ROUTE_SECONDS, hold: SIDING_HOLD_SECONDS })
+    } else if (train.turnbackPhase === 'stored' || train.turnbackPhase === 'awaiting_out') {
+      const depart = train.servicePlan?.departureAt ?? readyGameClock(s, train.turnbackReadyAt) + TURNBACK_ROUTE_SECONDS + TURNBACK_CLEAR_SECONDS
+      const freeAt = depart - TURNBACK_CLEAR_SECONDS
+      spans.push({ needAt: freeAt, hold: 0 })
+    } else if (train.turnbackPhase === 'exiting') {
+      const facility = s.turnbacks.find((item) => item.stationIdx === stationIdx)
+      const release = facility?.route?.trainId === train.id ? readyGameClock(s, facility.route.releaseAt) : s.clock
+      spans.push({ needAt: release, hold: 0 })
+    }
+  }
+  let free = -Infinity
+  spans.sort((a, b) => a.needAt - b.needAt)
+  for (const span of spans) {
+    const start = Math.max(span.needAt, free)
+    free = start + span.hold
+  }
+  return free
+}
+
+export function advanceShortTurnFlag(input: {
+  loop: boolean
+  clock: number
+  endAt: number
+  headwayMin: number
+  target: number | null
+  peakActive: boolean
+  nextShort: boolean
+  arrivalIfShort: number | null
+  sidingFreeAt: number
+}): { peakActive: boolean; nextShort: boolean; target: number | null } {
+  const peak = !input.loop && input.clock < input.endAt && input.target !== null && input.headwayMin <= 4
+  let peakActive = input.peakActive
+  let nextShort = input.nextShort
+  if (peak !== peakActive) {
+    peakActive = peak
+    nextShort = false
+  }
+  if (!peak || input.target === null) return { peakActive, nextShort, target: null }
+  if (!nextShort) return { peakActive, nextShort: true, target: null }
+  const arrival = input.arrivalIfShort
+  if (arrival === null || arrival + TURNBACK_CLEAR_SECONDS < input.sidingFreeAt) {
+    return { peakActive, nextShort: true, target: null }
+  }
+  return { peakActive, nextShort: false, target: input.target }
+}
+
+export function selectScheduledTurnback(s: GameState, depotId: DepotId, earliestDeparture?: number): number | null {
   const depot = s.depots[depotId]
   const target = defaultPeakTurnbackStation(s.line!, depotId)
-  const peak = !s.line!.loop && s.clock < s.endAt && target !== null && effectiveDepotHeadwayMin(s, depotId) <= 4
-  if (peak !== depot.peakShortTurnActive) {
-    depot.peakShortTurnActive = peak
-    depot.nextDepartureShortTurn = false
-  }
-  if (!peak || target === null) return null
-  const short = depot.nextDepartureShortTurn
-  depot.nextDepartureShortTurn = !short
-  return short ? target : null
+  const earliest = earliestDeparture ?? s.clock + plannedRunSeconds(s, depotApproachDistance(s, depotId)) + TERMINUS_DWELL
+  const departureAt = reserveOriginDeparture(s, depotId, earliest)
+  const arrival = target === null ? null : predictStationArrival(s, depot.stationIdx, depotId, departureAt, target)
+  const decision = advanceShortTurnFlag({
+    loop: !!s.line!.loop,
+    clock: s.clock,
+    endAt: s.endAt,
+    headwayMin: effectiveDepotHeadwayMin(s, depotId),
+    target,
+    peakActive: depot.peakShortTurnActive,
+    nextShort: depot.nextDepartureShortTurn,
+    arrivalIfShort: arrival,
+    sidingFreeAt: target === null ? -Infinity : turnbackSidingFreeAt(s, target),
+  })
+  depot.peakShortTurnActive = decision.peakActive
+  depot.nextDepartureShortTurn = decision.nextShort
+  return decision.target
 }
 
 export function reserveOriginDeparture(s: GameState, depotId: DepotId, earliest: number): number {
@@ -90,9 +231,7 @@ export function assignServicePlan(
   let loopArrivalAt: number | null = null
   for (let count = 0; count < n; count++) {
     const next = (previous + (train.dir === 0 ? 1 : -1) + n) % n
-    let distance = Math.abs(stationStopPosition(s, next, train.dir) - stationStopPosition(s, previous, train.dir))
-    if (s.line!.loop && Math.abs(next - previous) > 1) distance = s.geo!.total - distance
-    at += plannedRunSeconds(s, distance)
+    at += plannedRunSeconds(s, sectionRunDistance(s, previous, next, train.dir))
     if (s.line!.loop && next === originIdx) { loopArrivalAt = at; break }
     arrivals[next] = at
     if ((!s.line!.loop || kind === 'short') && next === train.destinationIdx) break
@@ -117,10 +256,10 @@ export function planDepotTrain(s: GameState, train: TrainState) {
 export function planTurnbackDeparture(s: GameState, train: TrainState, terminal: boolean) {
   train.delayMin = 0
   // 中间折返还要预留换端和出线时间。终点换端已在站台完成。
-  let at = s.clock + 110
+  let at = s.clock + RETURN_DEPARTURE_AFTER_ENTER_SECONDS
   if (terminal) {
     const depotId: DepotId = train.stopIdx === 0 ? 0 : 1
-    const shortTurnAt = selectScheduledTurnback(s, depotId)
+    const shortTurnAt = selectScheduledTurnback(s, depotId, s.clock + 30)
     train.turnbackAt = shortTurnAt
     train.destinationIdx = shortTurnAt ?? (train.dir === 0 ? s.stations.length - 1 : 0)
     train.scheduledShortTurn = shortTurnAt !== null

@@ -19,6 +19,10 @@ export const SAFETY_GAP = 240
 export const BLOCK_LEN = 800
 export const TRAIN_LEN = 140
 export const DEPOT_APPROACH = 240
+// 折返作业时长（游戏秒）：清客、道岔进路、存放线换端。出线后的站台停站另计。
+export const TURNBACK_CLEAR_SECONDS = 30
+export const TURNBACK_ROUTE_SECONDS = 20
+export const TURNBACK_CHANGE_SECONDS = 60
 export const MAX_DWELL = 60
 
 // 线路图纵向几何。信号闭锁与 Board 必须共用这些值，确保列车图形越过

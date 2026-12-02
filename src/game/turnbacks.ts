@@ -1,4 +1,4 @@
-import { TIME_SCALE, TRAIN_LEN } from './constants'
+import { TIME_SCALE, TRAIN_LEN, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
 import { stationStopPosition } from './geometry'
 import { turnbackStationIndexes } from './infrastructure'
 import { planTurnbackDeparture } from './servicePlan'
@@ -9,9 +9,18 @@ import type {
   TurnbackFacilityState,
 } from './types'
 
-const ROUTE_SECONDS = 20
-const CHANGE_END_SECONDS = 60
-const CLEAR_PASSENGERS_SECONDS = 30
+const ROUTE_SECONDS = TURNBACK_ROUTE_SECONDS
+const CHANGE_END_SECONDS = TURNBACK_CHANGE_SECONDS
+const CLEAR_PASSENGERS_SECONDS = TURNBACK_CLEAR_SECONDS
+
+// 进入折返线、换端后，超驰、大站车、跳停和临时限速都不再沿用。扣车和交路计划保留。
+export function clearTrainSpecialControls(train: TrainState) {
+  train.overrideEnabled = false
+  train.overrideSignals = false
+  train.expressStops = null
+  train.skip = false
+  train.manualVmax = null
+}
 // 仅检查道岔咽喉的实际近端范围；停在两侧站台信号前的列车由联锁信号继续防护，
 // 不应因为与道岔同属一个长闭塞而让折返进路永久无法建立。
 const SWITCH_CLEARANCE = 30
@@ -121,6 +130,7 @@ export function operateTurnbackRoute(s: GameState, stationIdx: number): string |
     }
     train.turnbackPhase = 'entering'
     train.turnbackReadyAt = facility.route.releaseAt
+    clearTrainSpecialControls(train)
     train.statusNote = '折返进路锁闭，驶入存放线'
     return `${train.num}号列车正驶入${s.line!.stations[stationIdx].name}存放线`
   }
@@ -201,6 +211,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
         continue
       }
       train.dir = dir
+      clearTrainSpecialControls(train)
       planTurnbackDeparture(s, train, true)
       finishTurnbackOnPlatform(s, train)
       onPlatformArrival?.(train)
@@ -229,6 +240,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
       facility.sidingBlock.reservedBy = null
       facility.sidingBlock.occupiedBy = train.id
       train.dir = train.dir === 0 ? 1 : 0
+      clearTrainSpecialControls(train)
       train.destinationIdx = terminalDestination(s, train.dir)
       train.scheduledShortTurn = false
       train.turnbackPhase = 'stored'
@@ -256,6 +268,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
   }
   for (const train of s.trains) {
     if (train.turnbackPhase === 'stored' && s.time >= train.turnbackReadyAt) {
+      clearTrainSpecialControls(train)
       train.turnbackPhase = 'awaiting_out'
       train.statusNote = `换端完成，等待办理至${train.dir === 0 ? '下行' : '上行'}正线进路`
     }

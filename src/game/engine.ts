@@ -68,7 +68,8 @@ import {
   stepTurnbacks,
   turnbackFacility,
 } from './turnbacks'
-import { assignServicePlan, depotHasPendingOriginTrain, desiredServiceFleet, planDepotTrain, plannedArrivalAt, selectScheduledTurnback } from './servicePlan'
+import { assignServicePlan, depotHasPendingOriginTrain, planDepotTrain, plannedArrivalAt, selectScheduledTurnback } from './servicePlan'
+import { seedOpeningService } from './opening'
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v))
 const rnd = (a: number, b: number) => a + Math.random() * (b - a)
@@ -221,20 +222,19 @@ export function initGame(cfg: GameConfig): GameState {
   }
   s.seq = totalFleet + 1
 
-  // 开局时线上无车，仅两端起始站（车库）各有一列车待发；随后按目标间隔依次上线，
-  // 早班从一开始就采用当天最密的发车间隔，而不是逐步放密。
-  launchFromDepot(s, 0)
-  launchFromDepot(s, 1)
-  const nextInitialDeparture = t0 + (headwayMin(cfg.scenarioId, t0) * 60) / TIME_SCALE
-  s.depots.forEach((depot) => { depot.lastDispatchAt = t0 })
-  s.nextDep = [nextInitialDeparture, nextInitialDeparture]
-  s.depots[0].nextDispatchAt = nextInitialDeparture
-  s.depots[1].nextDispatchAt = nextInitialDeparture
+  // 按当日运行图把已经发出的列车放到当前时刻；05:20 开班时仍只有两端刚出库的车。
+  seedOpeningService(s)
   s.demandOpenAt = computeDemandOpenAt(s)
   syncFleet(s)
   syncSignalSystem(s)
 
-  addLog(s, `值乘开始：${line.name}，两端起始站已备车，将按目标间隔陆续上线，祝调度顺利`, 'info')
+  addLog(
+    s,
+    s.trains.length > 2
+      ? `值乘开始：${line.name}，已按运行图布置在线列车，祝调度顺利`
+      : `值乘开始：${line.name}，两端起始站已备车，将按目标间隔陆续上线，祝调度顺利`,
+    'info',
+  )
   return s
 }
 
@@ -464,12 +464,7 @@ function arrive(s: GameState, t: TrainState) {
   }
 
   if (isTerminus && !arrivedFromDepot) {
-    if (!t.fault && s.clock < s.endAt && s.trains.length <= desiredServiceFleet(s)) {
-      t.lastAlight = t.pax
-      beginTurnback(s, t, i, true)
-      addLog(s, `${t.num}号列车在${s.line!.stations[i].name}终点清客，准备在站台换端`, 'info')
-      return
-    }
+    // 终点没有存车线，不在站台换端。清客后统一进入本端车库，对向由车库再发出。
     t.lastAlight = t.pax
     t.pax = 0
     t.toDepot = true
@@ -480,7 +475,8 @@ function arrive(s: GameState, t: TrainState) {
     t.state = 'dwell'
     t.dwellT = TERMINUS_DWELL
     t.dwellTotal = TERMINUS_DWELL
-    t.statusNote = t.fault ? '故障终到清客，准备回库检修' : s.clock >= s.endAt ? '末班终到清客，准备回库' : '平峰计划收车，终到清客回库'
+    t.statusNote = t.fault ? '故障终到清客，准备回库检修' : s.clock >= s.endAt ? '末班终到清客，准备回库' : '终到清客，准备回库'
+    addLog(s, `${t.num}号列车在${s.line!.stations[i].name}终点清客，准备回库`, 'info')
     return
   }
 
