@@ -16,6 +16,7 @@ import {
   TRACK_TRAIN_PX,
 } from '../src/game/constants'
 import {
+  blockIndexAt,
   blockSignal,
   departureSignalAspect,
   movementSignalLimit,
@@ -419,7 +420,9 @@ function turnbackSidingAndInterlockingWork(): boolean {
   const platformPosition = train.pos
   if (!turnbackTrainVisibleOnTrack(train)) return false
   syncSignalSystem(s)
-  if (!s.signals.blocks[0].some((block) => block.occupiedBy === train.id)) return false
+  const platformEntry = s.signals.entries.find((signal) => signal.stationIdx === stationIdx && signal.dir === 0)!
+  const approachBlock = blockIndexAt(s, s.geo!.km[stationIdx] - 1)
+  if (platformEntry.aspect !== 'red' || s.signals.blocks[0][approachBlock].occupiedBy !== null) return false
 
   advanceClockTo(s, train.turnbackReadyAt)
   stepSimulation(s, 0.1)
@@ -1263,6 +1266,37 @@ function occupiedPlatformEntrySignalStopsFollowingTrain(): boolean {
   return true
 }
 
+function berthedTrainReleasesApproachBlockSignal(): boolean {
+  for (const dir of [0, 1] as const) {
+    const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+    s.eventCooldownUntil = Infinity
+    const lead = s.trains[0]
+    s.trains = [lead]
+    const stationIdx = 6
+    lead.dir = dir
+    lead.depotMovement = null
+    lead.state = 'dwell'
+    lead.dwellT = 20
+    lead.dwellTotal = 30
+    lead.stopIdx = stationIdx
+    lead.nextStopIdx = stationIdx
+    lead.pos = stationStopPosition(s, stationIdx, dir)
+    lead.speed = 0
+    syncSignalSystem(s)
+    const probe = s.geo!.km[stationIdx] + (dir === 0 ? -1 : 1)
+    const approach = blockIndexAt(s, probe)
+    const signal = s.signals.blockSignals.find((item) => item.dir === dir && item.protectedBlockIdx === approach)
+    const entry = s.signals.entries.find((item) => item.stationIdx === stationIdx && item.dir === dir)!
+    if (s.signals.blocks[dir][approach].occupiedBy !== null) return false
+    if (!signal || signal.aspect !== 'green' || entry.aspect !== 'red') return false
+    lead.state = 'run'
+    lead.pos += dir === 0 ? -400 : 400
+    syncSignalSystem(s)
+    if (s.signals.blocks[dir][approach].occupiedBy !== lead.id || signal.aspect !== 'red') return false
+  }
+  return true
+}
+
 function manualSignalModesWork(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
   const train = s.trains[0]
@@ -1788,6 +1822,7 @@ check(entryRedStopsOneLampBeforeSignal(), '区间红灯停车应正好停在信�
 check(blockedDepartureStaysRed(), '前方闭塞占用时发车请求应保持红灯并让列车等待')
 check(entrySignalLocksAcrossTrainLength(), '入站信号应在车头越过后闭锁，并等待车尾离开后再开放')
 check(occupiedPlatformEntrySignalStopsFollowingTrain(), '站台有车时入站信号应阻止后续列车越过红灯')
+check(berthedTrainReleasesApproachBlockSignal(), '列车停稳后后方区间信号应恢复绿灯，站台仍由入站信号防护')
 check(manualSignalModesWork(), '信号应支持自动、开放一次、常开和常闭控制')
 check(entryAndPreopenedDepartureSignalsWork(), '入站开放一次应放行列车，预先开放的出站信号进站时不应回红')
 check(leadingTrainKeepsBlockPriority(), '人工放行后同一闭塞的后车不得抢占前车的下一闭塞')

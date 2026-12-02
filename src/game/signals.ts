@@ -8,6 +8,7 @@ import {
 import {
   blockSignalStopOffset,
   entrySignalCrossDistance,
+  stationStopPosition,
   trackMetersPerPixel,
 } from './geometry'
 import type {
@@ -115,13 +116,30 @@ export function blockSignal(
   )
 }
 
+function berthedOnPlatform(s: GameState, t: TrainState): boolean {
+  const onPlatform = t.state === 'dwell' || t.state === 'held' ||
+    (t.state === 'turnback' && (t.turnbackPhase === 'platform' || t.turnbackPhase === 'entering'))
+  if (!onPlatform) return false
+  const stop = stationStopPosition(s, t.stopIdx, t.dir)
+  let distance = Math.abs(t.pos - stop)
+  if (s.line!.loop) distance = Math.min(distance, s.geo!.total - distance)
+  return distance <= 1
+}
+
 export function trainOccupiedBlockIndexes(s: GameState, t: TrainState): number[] {
   if (t.depotMovement !== null) return []
-  // A train exactly at a station belongs to the block it arrived from. This leaves
-  // the outgoing block available for an explicit departure-signal request.
+  // 车头取中心后方一个极小量，避免正好压在站界上时把出站闭塞算成占用。
   const head = t.pos + (t.dir === 0 ? -EPSILON : EPSILON)
   const tail = t.pos + (t.dir === 0 ? -TRAIN_LEN : TRAIN_LEN)
   const indexes = new Set([blockIndexAt(s, head), blockIndexAt(s, tail)])
+  if (berthedOnPlatform(s, t)) {
+    const stationPos = s.geo!.km[t.stopIdx]
+    const probe = stationPos + (t.dir === 0 ? -1 : 1)
+    if (s.line!.loop || (probe >= 0 && probe < s.geo!.total)) {
+      // 已经停稳的列车由进站信号防护。来车方向闭塞出清，后方区间信号恢复绿灯。
+      indexes.delete(blockIndexAt(s, probe))
+    }
+  }
   return [...indexes]
 }
 
