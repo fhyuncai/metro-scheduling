@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
 import type { Action, GameState } from './types'
 import { applyAction } from './engine'
-import { SHIFT_END, SHIFT_START, TICK_MS } from './constants'
+import { SHIFT_END, SHIFT_START } from './constants'
 import { loadGame, saveGame } from './save'
 
 const initialState = (): GameState => ({
@@ -97,13 +97,21 @@ export function useGame() {
 
   const speed = state.speed
   const running = state.phase === 'playing' && !state.paused && !state.modal
+  // 仿真按显示器刷新推进（60Hz 屏上约每 16ms 一帧），倍速只放大这一帧的仿真时长。
+  // 这样 1× 和 15× 都保持流畅，不会再被固定 200ms 间隔卡成同一套低帧率。
   useEffect(() => {
     if (!running) return
-    const iv = setInterval(() => {
-      dispatch({ type: 'tick', dt: (TICK_MS / 1000) * speed })
-    }, TICK_MS)
-    return () => clearInterval(iv)
-  }, [running, speed])
+    let frame = 0
+    let last = performance.now()
+    const loop = (now: number) => {
+      const realDt = Math.min(0.05, (now - last) / 1000)
+      last = now
+      if (realDt > 0) dispatch({ type: 'tick', dt: realDt * speed })
+      frame = requestAnimationFrame(loop)
+    }
+    frame = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(frame)
+  }, [running, speed, dispatch])
 
   return { state, dispatch, saveFailed }
 }

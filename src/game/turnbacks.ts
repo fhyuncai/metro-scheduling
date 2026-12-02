@@ -11,6 +11,7 @@ import type {
 
 const ROUTE_SECONDS = 20
 const CHANGE_END_SECONDS = 60
+const CLEAR_PASSENGERS_SECONDS = 30
 // 仅检查道岔咽喉的实际近端范围；停在两侧站台信号前的列车由联锁信号继续防护，
 // 不应因为与道岔同属一个长闭塞而让折返进路永久无法建立。
 const SWITCH_CLEARANCE = 30
@@ -21,10 +22,10 @@ function terminalDestination(s: GameState, dir: Dir) {
 
 export function createTurnbackFacilities(s: Pick<GameState, 'line'>): TurnbackFacilityState[] {
   const last = s.line!.stations.length - 1
-  const indexes = [...new Set([...turnbackStationIndexes(s.line!), ...(!s.line!.loop ? [0, last] : [])])]
+  const indexes = turnbackStationIndexes(s.line!)
+    .filter((stationIdx) => s.line!.loop || (stationIdx > 0 && stationIdx < last))
   return indexes.map((stationIdx) => ({
     stationIdx,
-    terminal: !s.line!.loop && (stationIdx === 0 || stationIdx === last),
     controlMode: 'auto',
     sidingBlock: { occupiedBy: null, reservedBy: null },
     route: null,
@@ -42,8 +43,13 @@ export function turnbackTrain(s: GameState, facility: TurnbackFacilityState) {
     .sort((a, b) => a.lastArrival - b.lastArrival)[0] ?? null
 }
 
-export function turnbackTrainVisibleOnTrack(s: GameState, train: TrainState) {
+export function turnbackTrainVisibleOnTrack(train: TrainState) {
   if (train.state !== 'turnback') return train.state !== 'out'
+  return train.turnbackPhase === 'platform' || train.turnbackPhase === 'terminal'
+}
+
+export function turnbackDoorsOpen(s: GameState, train: TrainState): boolean {
+  if (train.turnbackPhase === 'terminal') return s.time < train.turnbackReadyAt - CHANGE_END_SECONDS / TIME_SCALE
   return train.turnbackPhase === 'platform' && s.time < train.turnbackReadyAt
 }
 
@@ -60,14 +66,16 @@ function switchAreaClear(s: GameState, stationIdx: number, trainId: string) {
   })
 }
 
-function receivingPlatformClear(s: GameState, stationIdx: number, train: TrainState) {
-  const stopPosition = stationStopPosition(s, stationIdx, train.dir)
+function receivingPlatformClear(s: GameState, stationIdx: number, dir: Dir, trainId: string) {
+  const stopPosition = stationStopPosition(s, stationIdx, dir)
   return s.trains.every((other) => {
     if (
-      other.id === train.id || other.state === 'out' ||
+      other.id === trainId || other.state === 'out' ||
       (other.state === 'turnback' && ['stored', 'awaiting_out'].includes(other.turnbackPhase ?? '')) ||
-      other.dir !== train.dir
+      other.dir !== dir
     ) return true
+    // 出库列车已经取得始发站台的进路，应先完成进站。
+    if (other.depotMovement === 'outbound' && other.nextStopIdx === stationIdx) return false
     let distance = Math.abs(other.pos - stopPosition)
     if (s.line!.loop) distance = Math.min(distance, s.geo!.total - distance)
     return distance >= TRAIN_LEN + 20
@@ -95,7 +103,7 @@ export function canOperateTurnbackRoute(s: GameState, stationIdx: number): boole
     if (s.clock < (train.servicePlan?.departureAt ?? s.clock) - 50) return false
     return facility.sidingBlock.occupiedBy === train.id &&
       switchAreaClear(s, stationIdx, train.id) &&
-      receivingPlatformClear(s, stationIdx, train)
+      receivingPlatformClear(s, stationIdx, train.dir, train.id)
   }
   return false
 }
@@ -129,20 +137,19 @@ export function operateTurnbackRoute(s: GameState, stationIdx: number): string |
   return null
 }
 
-export function beginTurnback(s: GameState, train: TrainState, stationIdx: number) {
-  train.turnbackAt = stationIdx
+export function beginTurnback(s: GameState, train: TrainState, stationIdx: number, terminal = false) {
+  train.turnbackAt = terminal ? null : stationIdx
   train.pax = 0
   train.speed = 0
   train.state = 'turnback'
-  train.turnbackPhase = 'platform'
-  train.turnbackReadyAt = s.time + 30 / TIME_SCALE
-  train.statusNote = `${turnbackFacility(s, stationIdx)?.terminal ? '终点' : '小交路'}终到清客，车门开启`
+  train.turnbackPhase = terminal ? 'terminal' : 'platform'
+  train.turnbackReadyAt = s.time + (CLEAR_PASSENGERS_SECONDS + (terminal ? CHANGE_END_SECONDS : 0)) / TIME_SCALE
+  train.statusNote = terminal ? '终点清客，车门开启' : '小交路终到清客，车门开启'
   train.stopIdx = stationIdx
   train.nextStopIdx = stationIdx
 }
 
 export function cancelTurnbackPlan(s: GameState, train: TrainState): boolean {
-  if (train.state === 'turnback' && turnbackFacility(s, train.stopIdx)?.terminal) return false
   if (train.turnbackPhase && train.turnbackPhase !== 'platform') return false
   const facility = train.turnbackAt === null ? undefined : turnbackFacility(s, train.turnbackAt)
   if (facility?.route?.trainId === train.id) return false
@@ -167,8 +174,41 @@ export function cancelTurnbackPlan(s: GameState, train: TrainState): boolean {
   return true
 }
 
+function finishTurnbackOnPlatform(s: GameState, train: TrainState) {
+  train.state = 'dwell'
+  train.turnbackPhase = null
+  train.turnbackReadyAt = 0
+  train.pos = stationStopPosition(s, train.stopIdx, train.dir)
+  train.nextStopIdx = train.stopIdx
+  train.dwellT = 30
+  train.dwellTotal = 30
+  train.departAt = s.clock
+  train.lastArrival = s.time
+  train.lastBoard = 0
+  train.lastAlight = 0
+  train.boardingCredit = 0
+}
+
 export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | 'ok') => void, onPlatformArrival?: (train: TrainState) => void) {
   for (const train of s.trains) {
+    if (train.turnbackPhase === 'terminal') {
+      if (turnbackDoorsOpen(s, train)) continue
+      train.statusNote = '终点清客完成，站台换端中'
+      if (s.time < train.turnbackReadyAt || train.hold !== 'none') continue
+      const dir = train.dir === 0 ? 1 : 0
+      if (!receivingPlatformClear(s, train.stopIdx, dir, train.id)) {
+        train.statusNote = '终点换端完成，等待对向站台腾空'
+        continue
+      }
+      train.dir = dir
+      planTurnbackDeparture(s, train, true)
+      finishTurnbackOnPlatform(s, train)
+      onPlatformArrival?.(train)
+      const destination = s.line!.stations[train.destinationIdx].name
+      train.statusNote = `终点站台换端完成，准备开往${destination}`
+      log(`${train.num}号列车在${s.line!.stations[train.stopIdx].name}完成站台换端，终到${destination}`, 'ok')
+      continue
+    }
     if (train.turnbackPhase === 'platform' && s.time >= train.turnbackReadyAt) {
       train.statusNote = '清客完成，车门关闭，等待办理进存放线进路'
     }
@@ -193,7 +233,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
       train.scheduledShortTurn = false
       train.turnbackPhase = 'stored'
       train.turnbackReadyAt = s.time + CHANGE_END_SECONDS / TIME_SCALE
-      planTurnbackDeparture(s, train, facility.terminal)
+      planTurnbackDeparture(s, train, false)
       train.statusNote = `存放线占用，1分钟换端整备中，换端后终到${s.line!.stations[train.destinationIdx].name}`
       for (const signal of s.signals.departures) {
         if (signal.requestedBy === train.id) {
@@ -207,24 +247,12 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
     }
     facility.route = null
     facility.sidingBlock.occupiedBy = null
-    train.state = 'dwell'
-    train.turnbackPhase = null
-    train.turnbackAt = facility.terminal && train.scheduledShortTurn ? train.destinationIdx : null
-    train.turnbackReadyAt = 0
-    train.pos = stationStopPosition(s, facility.stationIdx, train.dir)
-    train.stopIdx = facility.stationIdx
-    train.nextStopIdx = facility.stationIdx
-    train.dwellT = 30
-    train.dwellTotal = 30
-    train.departAt = s.clock
-    train.lastArrival = s.time
-    train.lastBoard = 0
-    train.lastAlight = 0
-    train.boardingCredit = 0
+    train.turnbackAt = null
+    finishTurnbackOnPlatform(s, train)
     onPlatformArrival?.(train)
     const destination = s.line!.stations[train.destinationIdx].name
-    train.statusNote = `${facility.terminal ? '终点' : '中间'}折返完成，准备${train.dir === 0 ? '下行' : '上行'}开往${destination}`
-    log(`${train.num}号列车在${s.line!.stations[facility.stationIdx].name}完成${facility.terminal ? '终点' : '中间'}折返，终到${destination}`, 'ok')
+    train.statusNote = `中间折返完成，准备${train.dir === 0 ? '下行' : '上行'}开往${destination}`
+    log(`${train.num}号列车在${s.line!.stations[facility.stationIdx].name}完成中间折返，终到${destination}`, 'ok')
   }
   for (const train of s.trains) {
     if (train.turnbackPhase === 'stored' && s.time >= train.turnbackReadyAt) {
@@ -240,12 +268,12 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
   }
 }
 
-export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilityState): string {
-  const train = turnbackTrain(s, facility)
+export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilityState, train = turnbackTrain(s, facility)): string {
   if (!train) return '暂无折返任务'
-  if (facility.route) return '进路锁闭，列车正在通过道岔'
   if (train.hold !== 'none') return '调度扣车未解除'
-  if (facility.controlMode === 'auto' && automaticRouteControlBlocked(s, facility)) return '人工常闭信号生效，自动进路暂停'
+  if (facility.route?.trainId === train.id) return '进路锁闭，列车正在通过道岔'
+  if (facility.controlMode === 'auto' && s.signals.entries.some((signal) => signal.stationIdx === facility.stationIdx &&
+    signal.dir === train.dir && signal.controlMode === 'closed')) return '人工常闭信号生效，自动进路暂停'
   if (s.time < train.turnbackReadyAt) return train.turnbackPhase === 'platform' ? '站台清客中' : '存放线换端中'
   if (train.turnbackPhase === 'platform') {
     if (facility.sidingBlock.occupiedBy || facility.sidingBlock.reservedBy) return '等待存放线腾空'
@@ -253,20 +281,9 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
   } else if (train.turnbackPhase === 'awaiting_out') {
     if (s.clock < (train.servicePlan?.departureAt ?? s.clock) - 50) return '等待运行图出线时刻'
     if (!switchAreaClear(s, facility.stationIdx, train.id)) return '等待道岔区列车出清'
-    if (!receivingPlatformClear(s, facility.stationIdx, train)) return '等待对向站台腾空'
+    if (!receivingPlatformClear(s, facility.stationIdx, train.dir, train.id)) return '等待对向站台腾空'
   }
   return facility.controlMode === 'manual' ? '条件满足，等待人工办理进路' : '条件满足，将自动办理进路'
-}
-
-export function clearTerminalTurnback(s: GameState, train: TrainState): boolean {
-  const facility = turnbackFacility(s, train.stopIdx)
-  if (!facility?.terminal || facility.route || train.turnbackPhase === null) return false
-  if (facility.sidingBlock.occupiedBy === train.id) facility.sidingBlock.occupiedBy = null
-  if (facility.sidingBlock.reservedBy === train.id) facility.sidingBlock.reservedBy = null
-  train.turnbackPhase = null
-  train.turnbackAt = null
-  train.scheduledShortTurn = false
-  return true
 }
 
 export function turnbackLocksSignal(

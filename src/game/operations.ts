@@ -1,13 +1,16 @@
 import { TIME_SCALE } from './constants'
 import { blockIndexAt, signalRestrictionReason } from './signals'
-import { desiredServiceFleet } from './servicePlan'
+import { depotHasPendingOriginTrain } from './servicePlan'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackTrain, turnbackWaitingReason } from './turnbacks'
 import type { DepotId, DispatchTask, GameState, TrainState } from './types'
 
 export function trainWaitingReason(s: GameState, train: TrainState): string {
+  if (train.turnbackPhase === 'terminal') {
+    return train.hold !== 'none' ? '调度扣车未解除' : train.statusNote
+  }
   if (train.state === 'turnback') {
     const facility = turnbackFacility(s, train.stopIdx)
-    return facility ? turnbackWaitingReason(s, facility) : train.statusNote
+    return facility ? turnbackWaitingReason(s, facility, train) : train.statusNote
   }
   if (train.hold !== 'none') return train.hold === 'next' ? '调度已下令下一站扣车' : '调度扣车，等待手动放行'
   if (train.statusNote.includes('运行图')) return '乘降完成，等待本班计划发车时刻'
@@ -39,9 +42,11 @@ export function trainWaitingReason(s: GameState, train: TrainState): string {
 export function depotWaitingReason(s: GameState, depotId: DepotId): string {
   const depot = s.depots[depotId]
   if (s.clock > s.endAt && s.lastDepartureSent[depotId]) return '运营计划结束'
-  if (s.dispatchQueue[depotId] > 0) return '手动加开已排队，等待始发站腾空'
-  if (s.trains.some((train) => !train.toDepot && train.stopIdx === depot.stationIdx && train.state === 'turnback')) return '终点折返接续，车库暂不重复补车'
-  if (s.trains.length >= desiredServiceFleet(s)) return '在线运力已满足当前计划，车库待命'
+  if (s.dispatchQueue[depotId] > 0) {
+    return depot.ready.some((vehicle) => (vehicle.readyAt ?? 0) <= s.time)
+      ? '手动加开已排队，等待出库进路开放' : '手动加开已排队，等待车辆就绪'
+  }
+  if (s.clock < s.endAt && depotHasPendingOriginTrain(s, depotId)) return '始发站已有待发列车'
   if (!depot.ready.some((vehicle) => (vehicle.readyAt ?? 0) <= s.time)) return '等待整备或检修车辆就绪'
   return depot.nextDispatchAt <= s.time ? '计划补车到时，等待发车条件' : '按计划等待下一次补车'
 }
@@ -62,7 +67,7 @@ export function dispatchTasks(s: GameState) {
     })
   }
   for (const train of s.trains) {
-    if (train.state === 'turnback' || train.state === 'out') continue
+    if ((train.state === 'turnback' && train.turnbackPhase !== 'terminal') || train.state === 'out') continue
     if (train.hold !== 'none' || (train.speed < 0.2 && train.statusNote.includes('红灯'))) {
       tasks.push({ key: train.id, kind: 'train', id: train.id, title: `#${train.num} · ${s.line!.stations[train.stopIdx].name}附近`,
         detail: trainWaitingReason(s, train), status: train.hold !== 'none' ? '可办理' : '等待中', priority: 1 })

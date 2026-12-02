@@ -561,12 +561,15 @@ b {
   padding: 8px 14px;
   position: sticky;
   top: 0;
-  z-index: 3;
-  background: linear-gradient(180deg, var(--bg) 70%, transparent);
+  /* 高于整条线路图层，滚动时信号灯和列车从标签下方经过。 */
+  z-index: 4;
+  background: var(--bg);
   gap: 8px;
 }
 
 .dir-tag {
+  position: relative;
+  z-index: 1;
   font-size: 12px;
   color: var(--dim);
   background: var(--panel);
@@ -581,6 +584,8 @@ b {
 
 .board {
   position: relative;
+  /* 把信号灯、列车的 z-index 关在线路图内部，避免盖住顶部方向标签。 */
+  z-index: 0;
   width: 100%;
   min-height: 60vh;
 }

@@ -57,7 +57,7 @@ import {
 } from './signals'
 import { dispatchReleaseAtStation, stepTrain } from './train'
 import { stationStopPosition } from './geometry'
-import { isTurnbackStation, sectionBlockCounts } from './infrastructure'
+import { sectionBlockCounts } from './infrastructure'
 import { signalFailureAt, signalRepairComplete } from './signalFailure'
 import { cancelIncidentControl, initializeIncident, startIncidentWork, stepIncident } from './incidents'
 import {
@@ -66,10 +66,9 @@ import {
   createTurnbackFacilities,
   operateTurnbackRoute,
   stepTurnbacks,
-  clearTerminalTurnback,
   turnbackFacility,
 } from './turnbacks'
-import { assignServicePlan, desiredServiceFleet, planDepotTrain, plannedArrivalAt, selectScheduledTurnback } from './servicePlan'
+import { assignServicePlan, depotHasPendingOriginTrain, desiredServiceFleet, planDepotTrain, plannedArrivalAt, selectScheduledTurnback } from './servicePlan'
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v))
 const rnd = (a: number, b: number) => a + Math.random() * (b - a)
@@ -457,7 +456,7 @@ function arrive(s: GameState, t: TrainState) {
   const serviceDir = t.dir
   recordStationArrival(s, t, i)
 
-  if (t.turnbackAt === i && t.turnbackPhase === null) {
+  if (!isTerminus && t.turnbackAt === i && t.turnbackPhase === null) {
     t.lastAlight = t.pax
     beginTurnback(s, t, i)
     addLog(s, `${t.num}号列车在${s.line!.stations[i].name}清客，申请进入折返存放线`, 'info')
@@ -467,8 +466,8 @@ function arrive(s: GameState, t: TrainState) {
   if (isTerminus && !arrivedFromDepot) {
     if (!t.fault && s.clock < s.endAt && s.trains.length <= desiredServiceFleet(s)) {
       t.lastAlight = t.pax
-      beginTurnback(s, t, i)
-      addLog(s, `${t.num}号列车在${s.line!.stations[i].name}终点清客，准备折返接续下一班`, 'info')
+      beginTurnback(s, t, i, true)
+      addLog(s, `${t.num}号列车在${s.line!.stations[i].name}终点清客，准备在站台换端`, 'info')
       return
     }
     t.lastAlight = t.pax
@@ -580,14 +579,14 @@ function leaveStation(s: GameState, t: TrainState) {
   if (s.line!.loop && t.servicePlan?.started && t.stopIdx === t.servicePlan.originIdx) {
     assignServicePlan(s, t, t.stopIdx, s.clock, 'loop')
   }
-  if (t.servicePlan && t.stopIdx === t.servicePlan.originIdx && !t.servicePlan.started) {
-    t.servicePlan.started = true
-    if (!s.line!.loop && (t.stopIdx === 0 || t.stopIdx === s.stations.length - 1)) {
-      const depotId: DepotId = t.stopIdx === 0 ? 0 : 1
-      s.depots[depotId].lastServiceDepartureAt = s.time
-      // 终点接续也占用始发班次，车库不能在同一时隙重复补车。
-      if (t.servicePlan.trip > 1) s.depots[depotId].lastDispatchAt = s.time
-    }
+  const plan = t.servicePlan
+  const startingTrip = plan && t.stopIdx === plan.originIdx && !plan.started
+  if (startingTrip) plan.started = true
+  const depot = s.depots[t.dir]
+  if (!t.toDepot && t.stopIdx === depot.stationIdx) {
+    depot.lastServiceDepartureAt = s.time
+    // 在站台接续或循环经过始发站的列车已提供班次，车库按实际间隔补车。
+    if (!startingTrip || plan.trip > 1) depot.lastDispatchAt = s.time
   }
   advanceStop(s, t)
   t.state = 'run'
@@ -714,15 +713,15 @@ function stepDemand(s: GameState, dt: number) {
 
 function depotDepartureClear(s: GameState, depotId: DepotId): boolean {
   const dir: Dir = depotId === 0 ? 0 : 1
-  return canDispatchFromStation(s, s.depots[depotId].stationIdx, dir)
+  return !s.trains.some((train) => train.state !== 'out' && train.depotMovement === 'outbound' && train.originDepot === depotId) &&
+    canDispatchFromStation(s, s.depots[depotId].stationIdx, dir)
 }
 
 function scheduledTurnbackForDeparture(s: GameState, depotId: DepotId): number | null {
   return selectScheduledTurnback(s, depotId)
 }
 
-function launchFromDepot(s: GameState, depotId: DepotId, allowPeakOverflow = false): boolean {
-  if (!allowPeakOverflow && s.trains.length >= s.fleet.max) return false
+function launchFromDepot(s: GameState, depotId: DepotId): boolean {
   if (!depotDepartureClear(s, depotId)) return false
   const depot = s.depots[depotId]
   const vehicleIdx = depot.ready.findIndex((vehicle) => (vehicle.readyAt ?? 0) <= s.time)
@@ -751,7 +750,7 @@ function stepAutoDispatch(s: GameState) {
     const depot = s.depots[depotId]
     const h = effectiveDepotHeadwayMin(s, depotId)
     if (s.clock >= s.endAt && !s.lastDepartureSent[depotId]) {
-      if (launchFromDepot(s, depotId, true)) {
+      if (launchFromDepot(s, depotId)) {
         s.lastDepartureSent[depotId] = true
         s.nextDep[depotId] = 0
         depot.nextDispatchAt = 0
@@ -768,14 +767,7 @@ function stepAutoDispatch(s: GameState) {
     const due = depot.lastDispatchAt + h * 60 / TIME_SCALE
     s.nextDep[depotId] = due
     depot.nextDispatchAt = due
-    if (s.dispatchQueue[depotId] === 0 && s.time + 1e-6 < due) continue
-    if (s.dispatchQueue[depotId] === 0) {
-      const terminalTrain = s.trains.some((train) =>
-        !train.toDepot && train.stopIdx === depot.stationIdx &&
-        (train.state === 'turnback' || (train.state === 'dwell' && !train.servicePlan?.started)),
-      )
-      if (terminalTrain || s.trains.length >= desiredServiceFleet(s)) continue
-    }
+    if (s.dispatchQueue[depotId] === 0 && (s.time + 1e-6 < due || depotHasPendingOriginTrain(s, depotId))) continue
     if (launchFromDepot(s, depotId)) {
       if (s.dispatchQueue[depotId] > 0) s.dispatchQueue[depotId]--
       // 发车间隔按游戏时钟折算：3 分钟间隔在 3× 时钟下为 60 秒真实间隔。
@@ -789,7 +781,7 @@ function stepEndOfService(s: GameState) {
   if (s.clock <= s.endAt) return
   for (const train of s.trains) {
     if (!s.line!.loop) {
-      if (train.state === 'turnback' && clearTerminalTurnback(s, train)) retireAtTerminal(s, train)
+      if (train.turnbackPhase === 'terminal') retireAtTerminal(s, train)
       continue
     }
     if (train.state === 'out' || train.state === 'turnback' || train.toDepot || train.depotMovement !== null) continue
@@ -797,8 +789,14 @@ function stepEndOfService(s: GameState) {
   }
 }
 
-function retireAtTerminal(s: GameState, train: TrainState) {
+export function retireAtTerminal(s: GameState, train: TrainState) {
   train.dir = train.stopIdx === 0 ? 1 : 0
+  train.pos = stationStopPosition(s, train.stopIdx, train.dir)
+  train.turnbackPhase = null
+  train.turnbackAt = null
+  train.turnbackReadyAt = 0
+  train.scheduledShortTurn = false
+  train.pax = 0
   train.toDepot = true
   train.returnDepot = train.stopIdx === 0 ? 0 : 1
   train.returnCleared = true
@@ -1272,8 +1270,8 @@ export function applyAction(s: GameState, a: Action): GameState {
     case 'setTurnbackPlan': {
       const t = s.trains.find((train) => train.id === a.trainId)
       const station = s.line!.stations[a.stationIdx]
-      if (!t || !station || t.toDepot || t.state === 'turnback' ||
-        !isTurnbackStation(s.line!.id, station.name)) return s
+      const facility = turnbackFacility(s, a.stationIdx)
+      if (!t || !station || !facility || t.toDepot || t.state === 'turnback') return s
       const ahead = s.line!.loop
         ? a.stationIdx !== t.stopIdx
         : t.dir === 0 ? a.stationIdx > t.stopIdx : a.stationIdx < t.stopIdx
@@ -1287,8 +1285,7 @@ export function applyAction(s: GameState, a: Action): GameState {
       t.turnbackAt = a.stationIdx
       t.destinationIdx = a.stationIdx
       t.scheduledShortTurn = false
-      const facility = turnbackFacility(s, a.stationIdx)
-      if (facility) facility.controlMode = 'manual'
+      facility.controlMode = 'manual'
       if (t.servicePlan) {
         const started = t.servicePlan.started
         const trip = t.servicePlan.trip
@@ -1391,15 +1388,15 @@ export function applyAction(s: GameState, a: Action): GameState {
         return s
       }
       const name = s.line!.stations[s.depots[a.depotId].stationIdx].name
-      if (s.trains.length < s.fleet.max && !depotDepartureClear(s, a.depotId)) {
+      if (!depotDepartureClear(s, a.depotId)) {
         s.dispatchQueue[a.depotId]++
         s.nextDep[a.depotId] = s.time
         s.depots[a.depotId].nextDispatchAt = s.time
-        addLog(s, `${name}车库发车暂缓：前方区间有车，待腾空后自动发出`, 'warn')
+        addLog(s, `${name}车库发车暂缓，待出库进路开放后自动发出`, 'warn')
         return s
       }
       if (launchFromDepot(s, a.depotId)) addLog(s, `${name}车库手动发车（待命 ${s.fleet.spare} 列）`, 'ok')
-      else addLog(s, `${name}车库暂无可加开车辆或运营列车已达高峰上限`, 'warn')
+      else addLog(s, `${name}车库暂无可加开车辆`, 'warn')
       return s
     }
     case 'setSignalMode': {
@@ -1437,7 +1434,7 @@ export function applyAction(s: GameState, a: Action): GameState {
       const t = s.trains.find((x) => x.id === a.trainId)
       if (!t || t.toDepot) return s
       if (t.state === 'turnback') {
-        if (clearTerminalTurnback(s, t)) {
+        if (t.turnbackPhase === 'terminal') {
           retireAtTerminal(s, t)
           addLog(s, `${t.num}号列车终点收车回库`, 'info')
         }

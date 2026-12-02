@@ -37,6 +37,7 @@ import { defaultPeakTurnbackStation, isTurnbackStation } from '../game/infrastru
 import {
   canOperateTurnbackRoute,
   turnbackFacility,
+  turnbackDoorsOpen,
   turnbackSignalLockLabel,
   turnbackTrain,
   turnbackTrainVisibleOnTrack,
@@ -68,10 +69,7 @@ type OverrideDraft = { trainId: string; speed: number; passSignals: boolean }
 const useLineColor = (l: string) => LINE_MAP.get(l)?.color ?? '#8fa1bd'
 
 function doorState(s: GameState, t: TrainState): 'open' | 'closed' {
-  if (
-    t.state === 'turnback' && t.turnbackPhase === 'platform' &&
-    s.time < t.turnbackReadyAt
-  ) return 'open'
+  if (t.state === 'turnback' && turnbackDoorsOpen(s, t)) return 'open'
   if (t.state === 'dwell' && t.dwellTotal > 0 && t.dwellT > t.dwellTotal * 0.35) return 'open'
   return 'closed'
 }
@@ -275,7 +273,7 @@ export default function Board({
   }
 
   const selectedTrain = tip?.kind === 'train' ? s.trains.find((t) => t.id === tip.id) : null
-  const train = selectedTrain && turnbackTrainVisibleOnTrack(s, selectedTrain) ? selectedTrain : null
+  const train = selectedTrain && turnbackTrainVisibleOnTrack(selectedTrain) ? selectedTrain : null
   const overrideTrain = overrideDraft
     ? s.trains.find((candidate) => candidate.id === overrideDraft.trainId) ?? null
     : null
@@ -365,7 +363,8 @@ export default function Board({
   const loadColor = (p: number) => (p > 92 ? '#ff5d6c' : p > 70 ? '#ffd24d' : '#4cd97b')
   const stateLabel = (t: TrainState) =>
     t.state === 'turnback'
-      ? t.turnbackPhase === 'stored' ? '存放线换端'
+      ? t.turnbackPhase === 'terminal' ? '终点站台换端'
+        : t.turnbackPhase === 'stored' ? '存放线换端'
         : t.turnbackPhase === 'awaiting_out' ? '等待出线进路'
           : t.turnbackPhase === 'platform' ? '等待入线进路'
             : '折返进路运行'
@@ -387,6 +386,7 @@ export default function Board({
 
   // 车况：有故障或待处置事件时显示具体原因。
   const trainCondition = (t: TrainState) => {
+    if (t.turnbackPhase === 'terminal') return '终点换端中'
     if (t.turnbackAt !== null) return t.turnbackPhase
       ? '中间折返中'
       : `${t.scheduledShortTurn ? '高峰小交路' : '计划'}至${s.line!.stations[t.turnbackAt].name}折返`
@@ -462,7 +462,6 @@ export default function Board({
   const trainDirLabel = (t: TrainState) => directionTravelLabel(t.dir)
 
   const turnbackCandidates = (t: TrainState) => s.turnbacks.filter((facility) => {
-    if (facility.terminal) return false
     if (s.trains.some((train) => train.id !== t.id && train.turnbackAt === facility.stationIdx)) return false
     if (loop) return facility.stationIdx !== t.stopIdx
     return t.dir === 0 ? facility.stationIdx > t.stopIdx : facility.stationIdx < t.stopIdx
@@ -708,7 +707,7 @@ export default function Board({
                 <span className="st-name">{st.name}</span>
                 <span className="st-badges">
                   {facility && (
-                    <span className={`turnback-badge ${facilityTrain ? 'active' : ''}`} title={facility.terminal ? '终点折返接续运营' : '具备中间折返、小交路或分段运营条件'}>
+                    <span className={`turnback-badge ${facilityTrain ? 'active' : ''}`} title="具备中间折返、小交路或分段运营条件">
                       {facilityTrain ? `折#${facilityTrain.num}` : '折'}
                     </span>
                   )}
@@ -747,7 +746,7 @@ export default function Board({
         })}
 
         {s.trains
-          .filter((t) => turnbackTrainVisibleOnTrack(s, t))
+          .filter(turnbackTrainVisibleOnTrack)
           .map((t) => {
             const p = load(t)
             return (
@@ -995,11 +994,13 @@ export default function Board({
             )}
             <button
               className="btn"
-              disabled={train.toDepot || train.state === 'turnback'}
+              disabled={train.toDepot || (train.state === 'turnback' && train.turnbackPhase !== 'terminal')}
               onClick={() =>
                 askConfirm(
                     `收车 ${train.num}号列车`,
-                    '列车将在下一站停车清客，再按当前方向空车回库；如带故障则转入车库检修。',
+                    train.turnbackPhase === 'terminal'
+                      ? '列车将在当前终点清客回库。'
+                      : '列车将在下一站停车清客，再按当前方向空车回库；如带故障则转入车库检修。',
                   () => dispatch({ type: 'removeTrain', trainId: train.id }),
                 )
               }
@@ -1057,7 +1058,7 @@ export default function Board({
               const activeTrain = turnbackTrain(s, facility)
               const phase = activeTrain?.turnbackPhase
               return <div className="turnback-panel">
-                <b>{facility.terminal ? '终点折返' : '小交路折返'}进路</b>
+                <b>小交路折返进路</b>
                 <div className="turnback-modes">
                   {(['auto', 'manual'] as const).map((mode) => <button key={mode} className={`btn ${facility.controlMode === mode ? 'good' : ''}`}
                     onClick={() => dispatch({ type: 'setTurnbackMode', stationIdx, mode })}>{mode === 'auto' ? '自动办理' : '人工办理'}</button>)}
@@ -1087,7 +1088,7 @@ export default function Board({
                         ? '办理正线至存放线进路'
                         : `办理存放线至${directionName(activeTrain!.dir)}正线进路`}
                     </button>
-                    {phase === 'platform' && !facility.terminal && (
+                    {phase === 'platform' && (
                       <button
                         className="btn turnback-route-btn"
                         onClick={() => dispatch({ type: 'cancelTurnbackPlan', trainId: activeTrain!.id })}
@@ -1097,7 +1098,6 @@ export default function Board({
                     )}
                   </>
                 )}
-                {activeTrain && facility.terminal && !facility.route && <button className="btn" onClick={() => dispatch({ type: 'removeTrain', trainId: activeTrain.id })}>收车回库</button>}
                 <small>进路建立后，道岔区两端相关信号自动闭塞；同一时刻只允许一条冲突进路。</small>
               </div>
             })()

@@ -3,9 +3,9 @@ import { SCENARIOS } from './scenarios'
 import { EVENT_DEFS } from './events'
 import { initializeIncident } from './incidents'
 import { TIME_SCALE } from './constants'
-import { buildGeo } from './engine'
-import { createSignalSystem } from './signals'
-import { createTurnbackFacilities } from './turnbacks'
+import { buildGeo, retireAtTerminal } from './engine'
+import { createSignalSystem, syncSignalSystem } from './signals'
+import { beginTurnback, createTurnbackFacilities } from './turnbacks'
 import { assignServicePlan } from './servicePlan'
 import type { GameState } from './types'
 
@@ -131,6 +131,15 @@ export function loadGame(): GameState | null {
       train.destinationIdx ??= train.turnbackAt ?? (train.dir === 0 ? line.stations.length - 1 : 0)
       train.scheduledShortTurn ??= false
       train.servicePlan ??= null
+      const atTerminal = !line.loop && (train.stopIdx === 0 || train.stopIdx === line.stations.length - 1)
+      if (atTerminal && train.state === 'turnback' && train.turnbackPhase !== 'terminal') {
+        // 已进入旧终点存放线的列车回库整备，仍占站台的列车改为站台换端。
+        if (train.turnbackPhase === 'platform' || train.turnbackPhase === 'entering') {
+          beginTurnback(s, train, train.stopIdx, true)
+        } else {
+          retireAtTerminal(s, train)
+        }
+      }
       if (!train.servicePlan && !train.toDepot) {
         assignServicePlan(s, train, train.stopIdx, s.clock, line.loop ? 'loop' : train.scheduledShortTurn ? 'short' : 'full')
         train.servicePlan!.started = train.depotMovement !== 'outbound' && train.state !== 'turnback'
@@ -140,22 +149,15 @@ export function loadGame(): GameState | null {
       station.lastPlannedArrival ??= [-1, -1]
       station.lastHeadway ??= [null, null]
     })
-    if (!Array.isArray(s.turnbacks)) s.turnbacks = createTurnbackFacilities(s)
-    const expectedTurnbacks = createTurnbackFacilities(s)
-    if (
-      s.turnbacks.length !== expectedTurnbacks.length ||
-      expectedTurnbacks.some((facility) =>
-        !s.turnbacks.some((savedFacility) => savedFacility.stationIdx === facility.stationIdx),
-      )
-    ) {
-      s.turnbacks = expectedTurnbacks.map((facility) => {
-        const savedFacility = s.turnbacks.find((saved) => saved.stationIdx === facility.stationIdx)
-        return savedFacility ? { ...facility, ...savedFacility, terminal: facility.terminal } : facility
-      })
-    }
-    s.turnbacks.forEach((facility) => {
-      facility.controlMode ??= 'auto'
-      facility.terminal ??= !line.loop && (facility.stationIdx === 0 || facility.stationIdx === line.stations.length - 1)
+    const savedTurnbacks = Array.isArray(s.turnbacks) ? s.turnbacks : []
+    s.turnbacks = createTurnbackFacilities(s).map((facility) => {
+      const saved = savedTurnbacks.find((value) => value.stationIdx === facility.stationIdx)
+      if (saved) {
+        facility.controlMode = saved.controlMode ?? facility.controlMode
+        facility.sidingBlock = saved.sidingBlock
+        facility.route = saved.route
+      }
+      return facility
     })
     s.depots.forEach((depot) => {
       depot.dispatchStrategy ??= s.headwayStrategy ?? 'default'
@@ -188,6 +190,7 @@ export function loadGame(): GameState | null {
       event.title = def.title
       event.desc = def.makeDesc(event.target, s)
     }
+    syncSignalSystem(s)
     s.paused = true
     s.modal = null
     s.signalFocus = undefined

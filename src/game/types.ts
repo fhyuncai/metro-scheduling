@@ -5,7 +5,7 @@ export type DepotId = 0 | 1
 
 export type TrainStateKind = 'run' | 'dwell' | 'held' | 'turnback' | 'out'
 export type DepotMovement = 'outbound' | 'inbound' | null
-export type TurnbackPhase = 'platform' | 'entering' | 'stored' | 'awaiting_out' | 'exiting' | null
+export type TurnbackPhase = 'terminal' | 'platform' | 'entering' | 'stored' | 'awaiting_out' | 'exiting' | null
 
 export interface TrainServicePlan {
   trip: number
@@ -272,7 +272,6 @@ export type TurnbackRouteKind = 'to_siding' | 'to_mainline'
 
 export interface TurnbackFacilityState {
   stationIdx: number
-  terminal: boolean
   controlMode: 'auto' | 'manual'
   sidingBlock: {
     occupiedBy: string | null

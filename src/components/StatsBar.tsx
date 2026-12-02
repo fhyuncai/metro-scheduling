@@ -23,10 +23,7 @@ export default function StatsBar({ s }: { s: GameState }) {
         <span>平均候车</span>
       </div>
       <div className="stat">
-        <b>
-          {s.trains.length}
-          <small>/{s.fleet.max}</small>
-        </b>
+        <b>{s.trains.length}</b>
         <span>运营列车</span>
       </div>
       <div className="stat">

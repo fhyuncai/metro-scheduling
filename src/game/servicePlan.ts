@@ -116,18 +116,27 @@ export function planDepotTrain(s: GameState, train: TrainState) {
 
 export function planTurnbackDeparture(s: GameState, train: TrainState, terminal: boolean) {
   train.delayMin = 0
-  // 换端一分钟、折出二十秒、对向站台乘降三十秒。
+  // 中间折返还要预留换端和出线时间。终点换端已在站台完成。
   let at = s.clock + 110
   if (terminal) {
     const depotId: DepotId = train.stopIdx === 0 ? 0 : 1
     const shortTurnAt = selectScheduledTurnback(s, depotId)
-    train.turnbackAt = shortTurnAt ?? train.stopIdx
+    train.turnbackAt = shortTurnAt
     train.destinationIdx = shortTurnAt ?? (train.dir === 0 ? s.stations.length - 1 : 0)
     train.scheduledShortTurn = shortTurnAt !== null
-    at = reserveOriginDeparture(s, depotId, at)
+    at = reserveOriginDeparture(s, depotId, s.clock + 30)
   }
   assignServicePlan(s, train, train.stopIdx, at,
     s.line!.loop ? 'loop' : terminal ? train.scheduledShortTurn ? 'short' : 'full' : 'return', 30)
+}
+
+export function depotHasPendingOriginTrain(s: GameState, depotId: DepotId): boolean {
+  const depot = s.depots[depotId]
+  return s.trains.some((train) =>
+    !train.toDepot && train.stopIdx === depot.stationIdx &&
+    (train.turnbackPhase === 'terminal' ||
+      (train.dir === depotId && train.state === 'dwell' && !train.servicePlan?.started)),
+  )
 }
 
 export function plannedArrivalAt(train: TrainState, stationIdx: number): number | null {

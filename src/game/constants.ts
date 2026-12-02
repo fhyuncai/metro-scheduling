@@ -29,8 +29,6 @@ export const TRACK_TRAIN_PX = 38
 export const TRACK_TRAIN_OFFSET_PX = 6
 export const TRACK_SIGNAL_PX = 8
 
-export const TICK_MS = 200
-
 // 游戏时钟换算：1× 档位下，现实 1 秒 ≈ 游戏 0.05 分钟（3 游戏秒）。
 // 列车停站、发车间隔、行车间隔统计与客流到达均按游戏时钟推进，
 // 保证班次时刻与实际服务间隔一致；列车物理运行、信号与突发事件处置仍按真实仿真时间推进。
