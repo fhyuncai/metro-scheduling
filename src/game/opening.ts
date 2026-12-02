@@ -9,6 +9,7 @@ import {
   TURNBACK_ROUTE_SECONDS,
 } from './constants'
 import { entrySignalStopDistance, stationStopPosition } from './geometry'
+import { FIRST_TRAINS } from './firstTrains'
 import { defaultPeakTurnbackStation } from './infrastructure'
 import { headwayMin } from './scenarios'
 import {
@@ -90,7 +91,8 @@ interface SimEvent {
   dutyId: number
 }
 
-// 从运营开始按默认发车间隔和折返存放线空闲情况回放运行图，把仍在线上的车放到当前时刻。
+// 5:20 开班时按公布首班车时刻把尚未发出的车停在起始站。
+// 更晚的开局仍按车库间隔和折返存放线回放运行图，把仍在线上的车放到当前时刻。
 export function seedOpeningService(s: GameState) {
   const now = s.clock
   const scenario = s.cfg!.scenarioId
@@ -431,8 +433,71 @@ export function seedOpeningService(s: GameState) {
     }
   }
 
-  scheduleDepot(0, SHIFT_START)
-  scheduleDepot(1, SHIFT_START)
+  // 首班车占用本方向车库的车底。终点站的首班顶替该车库的第一班，避免到点后再从车库补发一列。
+  const openingDepartures = new Map<DepotId, number>()
+  if (now <= SHIFT_START + 1e-4) {
+    const occupied = new Set<string>()
+    const trips = (FIRST_TRAINS[s.line!.id] ?? [])
+      .filter((trip) => {
+        const depart = trip.departMin * 60
+        return depart >= now - 1e-4 && depart < 12 * 3600 &&
+          trip.originIdx >= 0 && trip.originIdx < n &&
+          (trip.kind === 'loop' || (trip.destinationIdx >= 0 && trip.destinationIdx < n))
+      })
+      .sort((a, b) => a.dir - b.dir || a.originIdx - b.originIdx || a.departMin - b.departMin)
+    for (const trip of trips) {
+      const platform = `${trip.originIdx}:${trip.dir}`
+      if (occupied.has(platform)) continue
+      const depotId: DepotId = trip.dir
+      const vehicleIdx = pools[depotId].findIndex((vehicle) => (vehicle.readyAt ?? -Infinity) <= now)
+      if (vehicleIdx < 0) continue
+      occupied.add(platform)
+      const [vehicle] = pools[depotId].splice(vehicleIdx, 1)
+      const depart = trip.departMin * 60
+      const destinationIdx = trip.kind === 'loop' ? (trip.dir === 0 ? n - 1 : 0) : trip.destinationIdx
+      const short = trip.kind === 'short'
+      const physical = stationDwellSeconds(s, trip.originIdx)
+      const duty: Duty = {
+        id: dutySerial++,
+        num: vehicle.num,
+        originDepot: depotId,
+        launchIndex: launchSerial++,
+        dir: trip.dir,
+        destinationIdx,
+        turnbackAt: short ? destinationIdx : null,
+        scheduledShortTurn: short,
+        plan: {
+          originIdx: trip.originIdx,
+          departureAt: depart,
+          kind: trip.kind,
+          started: false,
+          trip: 1,
+          originDwell: physical,
+        },
+        state: { type: 'dwell', t0: now - physical, t1: depart, idx: trip.originIdx, physical },
+        token: 0,
+        stowed: false,
+        pendingLap: false,
+      }
+      duties.push(duty)
+      arm(duty, duty.state)
+      // 环线两个方向的首班都从各自车库出车底；非环线只有停在车库所在站的首班才占住该车库的发车槽。
+      if (loop || trip.originIdx === depotStation(depotId)) {
+        const previous = openingDepartures.get(depotId)
+        if (previous === undefined || depart < previous) openingDepartures.set(depotId, depart)
+      }
+    }
+  }
+  for (const depotId of [0, 1] as DepotId[]) {
+    const depart = openingDepartures.get(depotId)
+    if (depart === undefined) {
+      scheduleDepot(depotId, SHIFT_START)
+      continue
+    }
+    if (!loop) bookShortTurn(depotId, depart, depart)
+    sims[depotId].lastDispatch = depart
+    scheduleDepot(depotId, nextLeave(depart))
+  }
   for (let guard = 0; guard < 200000 && heap.length; guard++) {
     const event = popEvent()!
     if (event.at > now + 1e-4) break

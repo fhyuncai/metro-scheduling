@@ -594,16 +594,19 @@ export function movementSignalLimit(
             s.signals.blocks[train.dir][next].reservedBy = train.id
           }
         } else {
-          stopDistance = Math.max(
-            0,
-            distance - blockSignalStopOffset(
-              s,
-              intervalSignal.sectionIdx,
-              intervalSignal.boundaryIdx,
-              train.dir,
-            ),
+          const offset = blockSignalStopOffset(
+            s,
+            intervalSignal.sectionIdx,
+            intervalSignal.boundaryIdx,
+            train.dir,
           )
-          speedLimit = stopLimit(stopDistance, dt, decel)
+          const remaining = distance - offset
+          // 停车点仍在前方时，停在灯的近端。已经越过该点的列车不再被这架信号
+          // 钉在原地：前车离站后车尾会重新占用接近闭塞，后车此时应继续驶到入站信号。
+          if (remaining > -0.5) {
+            stopDistance = Math.max(0, remaining)
+            speedLimit = stopLimit(stopDistance, dt, decel)
+          }
         }
       }
     }

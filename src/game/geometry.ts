@@ -31,8 +31,8 @@ export function signalLampDistance(s: GameState, stationIdx = 0, dir: Dir = 0): 
   return TRACK_SIGNAL_PX * trackMetersPerPixel(s, stationIdx, dir)
 }
 
-// 区间信号位于两个固定长度闭塞的边界。灯画在边界的来车一侧，车头还要比灯的近端
-// 再留出一个灯的直径，因此列车中心要退开：两个灯径、半个车长和车头偏移。
+// 区间信号灯画在闭塞边界的来车一侧，灯身占一个灯径。车头停在灯的近端，
+// 与入站红灯相同；中心因此退开一个灯径、半个车长和车头偏移。
 // 首、末闭塞在画面上还包含半个站台间距，中间闭塞只有标准区间高度，按来车侧像素换算。
 export function blockSignalStopOffset(
   s: GameState,
@@ -44,7 +44,7 @@ export function blockSignalStopOffset(
   const approachBlockIdx = dir === 0 ? boundaryIdx : boundaryIdx + 1
   const approachPixels = TRACK_SECTION_PX +
     (approachBlockIdx === 0 || approachBlockIdx === count - 1 ? TRACK_STATION_PX / 2 : 0)
-  const stopPixels = TRACK_SIGNAL_PX * 2 + TRACK_TRAIN_PX / 2 + TRACK_TRAIN_OFFSET_PX
+  const stopPixels = TRACK_SIGNAL_PX + TRACK_TRAIN_PX / 2 + TRACK_TRAIN_OFFSET_PX
   return stopPixels * BLOCK_LEN / approachPixels
 }
 

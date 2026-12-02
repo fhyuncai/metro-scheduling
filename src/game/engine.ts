@@ -139,13 +139,17 @@ function stationDemandRates(s: GameState, stationIdx: number): [number, number] 
   return rates
 }
 
-// 计算各站各方向的开站候车时刻：按首班车从两端起始站的预计到达时间提前 20 分钟。
-// 车门关闭、车站开放到首班车到达之间乘客才会陆续进站，避免无车时提前堆积客流。
+// 各站在该方向最早一班预计到达前 20 分钟开站。多点首班时取会经过该站的最早一班。
 function computeDemandOpenAt(s: GameState): [number, number][] {
   return s.stations.map((_, i) => ([0, 1] as Dir[]).map((dir) => {
-    const firstTrain = s.trains.find((train) => train.dir === dir)
-    const arrival = firstTrain ? plannedArrivalAt(firstTrain, i) : null
-    return (arrival ?? s.clock) - 20 * 60
+    let earliest: number | null = null
+    for (const train of s.trains) {
+      if (train.dir !== dir || train.toDepot || train.state === 'out') continue
+      const arrival = plannedArrivalAt(train, i)
+      if (arrival === null) continue
+      if (earliest === null || arrival < earliest) earliest = arrival
+    }
+    return (earliest ?? s.clock) - 20 * 60
   }) as [number, number])
 }
 
@@ -222,17 +226,21 @@ export function initGame(cfg: GameConfig): GameState {
   }
   s.seq = totalFleet + 1
 
-  // 按当日运行图把已经发出的列车放到当前时刻；05:20 开班时仍只有两端刚出库的车。
+  // 5:20 按公布首班车时刻把未发出的车停在起始站；更晚开局则回放车库运行图。
   seedOpeningService(s)
   s.demandOpenAt = computeDemandOpenAt(s)
   syncFleet(s)
   syncSignalSystem(s)
 
+  const firstTrainWaiting = s.trains.some((train) =>
+    train.state === 'dwell' && train.servicePlan?.started === false && (train.servicePlan.departureAt ?? 0) > s.clock)
   addLog(
     s,
-    s.trains.length > 2
-      ? `值乘开始：${line.name}，已按运行图布置在线列车，祝调度顺利`
-      : `值乘开始：${line.name}，两端起始站已备车，将按目标间隔陆续上线，祝调度顺利`,
+    firstTrainWaiting
+      ? `值乘开始：${line.name}，首班车已停在起始站，到点发车，祝调度顺利`
+      : s.trains.length > 2
+        ? `值乘开始：${line.name}，已按运行图布置在线列车，祝调度顺利`
+        : `值乘开始：${line.name}，两端起始站已备车，将按目标间隔陆续上线，祝调度顺利`,
     'info',
   )
   return s

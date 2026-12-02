@@ -2,6 +2,7 @@ import { applyAction, depotTurnaroundDuration, initGame, startEvent, stepSimulat
 import { LINES } from '../src/game/data'
 import {
   BLOCK_LEN,
+  DEPOT_APPROACH,
   MAX_DWELL,
   MEDICAL_DWELL,
   SHIFT_END,
@@ -94,8 +95,10 @@ function reachesStationAtZeroSpeed(): boolean {
 
 function depotLifecycleWorks(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
-  // 仅保留两端车库发出的两列车，避免线上预布车队干扰流程断言。
-  s.trains = s.trains.slice(0, 2)
+  // 开班首班停在站台。这里另组一列出库车，避免首班车干扰回库流程断言。
+  const outbound = s.trains[0]
+  const other = s.trains.find((train) => train !== outbound) ?? outbound
+  s.trains = outbound === other ? [outbound] : [outbound, other]
   const totalAtStart =
     s.trains.length +
     s.depots[0].ready.length +
@@ -104,7 +107,18 @@ function depotLifecycleWorks(): boolean {
     s.depots[1].repairs.length
   if (s.depots.length !== 2 || totalAtStart <= s.fleet.max || s.depots[0].ready.length === 0) return false
 
-  const outbound = s.trains[0]
+  outbound.depotMovement = 'outbound'
+  outbound.state = 'run'
+  outbound.dir = 0
+  outbound.originDepot = 0
+  outbound.pos = -DEPOT_APPROACH
+  outbound.speed = 0
+  outbound.stopIdx = 0
+  outbound.nextStopIdx = 0
+  outbound.toDepot = false
+  outbound.turnbackAt = null
+  outbound.turnbackPhase = null
+  outbound.scheduledShortTurn = false
   if (outbound.depotMovement !== 'outbound' || outbound.state !== 'run' || outbound.pos >= 0) return false
   for (let i = 0; i < 1000 && outbound.depotMovement !== null; i++) stepSimulation(s, 0.5)
   if (outbound.depotMovement !== null || outbound.state !== 'dwell') return false
@@ -179,6 +193,8 @@ function offpeakDispatchUsesActualDepartures(): boolean {
   const s = initGame({ lineId: '1', scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
   s.trains = []
+  // 首班车还停在站台，车库锚点是它们的发车时刻。这里测的是平峰间隔本身，锚到当前时刻。
+  for (const depot of s.depots) depot.lastDispatchAt = s.time
   applyAction(s, { type: 'setHeadwayStrategy', strategy: 'offpeak' })
   const start = s.time
   for (let tick = 0; tick < 140; tick++) stepSimulation(s, 1)
@@ -309,11 +325,21 @@ function loopRunsBothDirections(): boolean {
   s.depots.forEach((depot) => { depot.ready = [] })
   const inner = s.trains.find((train) => train.dir === 0)
   const outer = s.trains.find((train) => train.dir === 1)
-  if (!inner || !outer || inner.depotMovement !== 'outbound' || outer.depotMovement !== 'outbound') return false
+  const depart = 5 * 3600 + 25 * 60
+  if (!inner || !outer || inner.depotMovement !== null || outer.depotMovement !== null) return false
+  if (inner.state !== 'dwell' || outer.state !== 'dwell') return false
+  if (inner.servicePlan?.originIdx !== 0 || outer.servicePlan?.originIdx !== 0) return false
+  if (inner.servicePlan.departureAt !== depart || outer.servicePlan?.departureAt !== depart) return false
+  if (s.fleet.max % 2 !== 0) return false
+  stepSimulation(s, 1)
+  if (inner.state !== 'dwell' || outer.state !== 'dwell') return false
   const innerStart = inner.pos
   const outerStart = outer.pos
-  stepSimulation(s, 1)
-  return inner.pos > innerStart && outer.pos < outerStart && s.fleet.max % 2 === 0
+  stepSimulation(s, (depart - s.clock) / TIME_SCALE + 2)
+  return inner.servicePlan.started === true && outer.servicePlan?.started === true &&
+    inner.state === 'run' && outer.state === 'run' &&
+    inner.dir === 0 && outer.dir === 1 &&
+    inner.pos !== innerStart && outer.pos !== outerStart
 }
 
 function visualSectionDistanceRepeatsBlocks(): boolean {
@@ -389,7 +415,7 @@ function intervalRedStopsAtItsOwnLamp(): boolean {
     const approachBlockIdx = dir === 0 ? boundaryIdx : boundaryIdx + 1
     const approachPixels = TRACK_SECTION_PX +
       (approachBlockIdx === 0 || approachBlockIdx === count - 1 ? TRACK_STATION_PX / 2 : 0)
-    const stopPixels = TRACK_SIGNAL_PX * 2 + TRACK_TRAIN_PX / 2 + TRACK_TRAIN_OFFSET_PX
+    const stopPixels = TRACK_SIGNAL_PX + TRACK_TRAIN_PX / 2 + TRACK_TRAIN_OFFSET_PX
     const expected = boundary + (dir === 0 ? -offset : offset)
     if (
       train.statusNote !== '前方闭塞红灯停车' ||
@@ -398,6 +424,44 @@ function intervalRedStopsAtItsOwnLamp(): boolean {
     ) return false
   }
   return true
+}
+
+function followerReachesEntryInsteadOfFreezingBetweenSignals(): boolean {
+  const s = initGame({ lineId: '18', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  s.depots.forEach((depot) => { depot.ready = [] })
+  const tong = s.line!.stations.findIndex((station) => station.name === '通南路')
+  const chang = s.line!.stations.findIndex((station) => station.name === '长江南路')
+  const trains = s.trains.filter((train) => train.dir === 0).slice(0, 2)
+  s.trains = trains
+  trains.forEach((train, index) => {
+    train.depotMovement = null
+    train.state = 'run'
+    train.dir = 0
+    train.servicePlan!.started = true
+    train.turnbackAt = null
+    train.toDepot = false
+    train.stopIdx = tong
+    train.nextStopIdx = chang
+    train.destinationIdx = s.stations.length - 1
+    train.pos = s.geo!.km[tong] + (index === 0 ? 80 : -700)
+    train.speed = 22
+  })
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: chang, dir: 0, mode: 'closed' })
+  for (let i = 0; i < 5000 && trains.some((train) => train.speed > 0.05); i++) stepSimulation(s, 0.1)
+  const signal = blockSignal(s, tong, 0, 0)!
+  const intervalStop = signal.protectedBlockIdx * BLOCK_LEN - blockSignalStopOffset(s, tong, 0, 0)
+  const entryStop = s.geo!.km[chang] - entrySignalCrossDistance(s, chang, 0) - signalLampDistance(s, chang, 0)
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: chang, dir: 0, mode: 'auto' })
+  let frozenBetween = false
+  let rear = trains[0]
+  for (let i = 0; i < 1500; i++) {
+    stepSimulation(s, 0.1)
+    rear = trains.reduce((a, b) => (a.pos < b.pos ? a : b))
+    if (rear.speed < 0.05 && entryStop - rear.pos > 40 && rear.pos > intervalStop + 30) frozenBetween = true
+    if (rear.pos >= entryStop - 1) break
+  }
+  return !frozenBetween && rear.pos >= entryStop - 1
 }
 
 function turnbackSidingAndInterlockingWork(): boolean {
@@ -812,10 +876,40 @@ function sameDirTrainsSeparated(s: GameState): boolean {
 
 function openingPlacementsFollowTimetable(): boolean {
   const weekday = initGame({ lineId: '1', scenarioId: 'weekday' })
-  if (weekday.trains.length !== 2 || weekday.trains[0].dir !== 0 || weekday.trains[0].pos >= 0) return false
+  weekday.eventCooldownUntil = Infinity
+  const depart = 5 * 3600 + 30 * 60
+  const fuji = weekday.trains.find((train) => train.dir === 0 && train.servicePlan?.originIdx === 0)
+  const railway = weekday.trains.find((train) => train.dir === 0 && train.servicePlan?.originIdx === 12)
+  const xinzhuang = weekday.trains.find((train) => train.dir === 1 && train.servicePlan?.originIdx === weekday.stations.length - 1)
+  if (!fuji || !railway || !xinzhuang || weekday.trains.length !== 3) return false
   if (weekday.trains.some((train) =>
-    train.depotMovement !== 'outbound' || train.scheduledShortTurn || train.turnbackAt !== null,
+    train.depotMovement !== null || train.state !== 'dwell' || train.pos <= -DEPOT_APPROACH ||
+    train.scheduledShortTurn || train.turnbackAt !== null ||
+    train.servicePlan?.started !== false || train.servicePlan.departureAt !== depart,
   )) return false
+  if (fuji.destinationIdx !== weekday.stations.length - 1 || railway.destinationIdx !== weekday.stations.length - 1) return false
+  if (xinzhuang.destinationIdx !== 0 || !sameDirTrainsSeparated(weekday)) return false
+  const fleet = weekday.trains.length + weekday.depots.reduce(
+    (total, depot) => total + depot.ready.length + depot.repairs.length, 0,
+  )
+  if (fleet !== weekday.line!.fleet.service + weekday.line!.fleet.reserve) return false
+  const headway = headwayMin('weekday', weekday.clock) * 60
+  const expectedDispatch = weekday.time + (depart + headway - weekday.clock) / TIME_SCALE
+  if (weekday.depots.some((depot) => Math.abs(depot.nextDispatchAt - expectedDispatch) > 0.05)) return false
+  stepSimulation(weekday, (depart - weekday.clock) / TIME_SCALE - 1)
+  if (weekday.trains.length !== 3 || weekday.trains.some((train) => train.servicePlan?.started)) return false
+  stepSimulation(weekday, 3)
+  if (weekday.trains.length !== 3 || weekday.trains.some((train) => !train.servicePlan?.started)) return false
+  stepSimulation(weekday, headway / TIME_SCALE)
+  if (weekday.trains.length <= 3) return false
+
+  const suburban = initGame({ lineId: '16', scenarioId: 'weekday' })
+  const intermediate = suburban.trains.filter((train) => {
+    const origin = train.servicePlan?.originIdx
+    return origin !== undefined && origin !== 0 && origin !== suburban.stations.length - 1 &&
+      train.state === 'dwell' && train.servicePlan?.started === false
+  })
+  if (intermediate.length < 2) return false
 
   const peak = initGame({ lineId: '2', scenarioId: 'peak' })
   const shorts = peak.trains.filter((train) => train.scheduledShortTurn)
@@ -982,17 +1076,29 @@ function eventLogRecordsResolution(): boolean {
 function stationsOpenBeforeFirstTrain(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
-  const mid = 15
-  // 起点站开局即开站；中远端车站要等首班车预计到达前 20 分钟才开站。
+  // 起点站开局即开站；仍要等最早一班到达前 20 分钟才开站的车站先不积累客流。
   if (s.demandOpenAt[0][0] > s.clock) return false
-  if (s.demandOpenAt[mid][0] <= s.clock) return false
-  const firstArrival = s.trains.find((train) => train.dir === 0)!.servicePlan!.arrivals[mid]!
-  if (Math.abs(firstArrival - s.demandOpenAt[mid][0] - 20 * 60) > 1e-6) return false
-  const beforeOpening = (s.demandOpenAt[mid][0] - s.clock) / TIME_SCALE - 1
+  let station = -1
+  for (let i = 0; i < s.stations.length; i++) {
+    const openAt = s.demandOpenAt[i][0]
+    if (openAt <= s.clock) continue
+    let earliest: number | null = null
+    for (const train of s.trains) {
+      if (train.dir !== 0) continue
+      const at = train.servicePlan?.arrivals[i]
+      if (at == null) continue
+      if (earliest === null || at < earliest) earliest = at
+    }
+    if (earliest === null || Math.abs(earliest - openAt - 20 * 60) > 1e-6) return false
+    station = i
+    break
+  }
+  if (station < 0) return false
+  const beforeOpening = (s.demandOpenAt[station][0] - s.clock) / TIME_SCALE - 1
   stepSimulation(s, beforeOpening)
-  if (s.stations[mid].wait[0] !== 0) return false
+  if (s.stations[station].wait[0] !== 0) return false
   stepSimulation(s, 2)
-  return s.stations[mid].wait[0] > 0
+  return s.stations[station].wait[0] > 0
 }
 
 function slowZonesExpire(): boolean {
@@ -1461,6 +1567,8 @@ function signalFailureRequiresDispatch(): boolean {
     train.nextStopIdx = stationIdx
     train.pos = stationStopPosition(s, stationIdx, 0)
     train.dwellT = 0
+    // 开局首班车要等到公布时刻才请求发车。这里测的是已经可以发车的列车。
+    if (train.servicePlan) train.servicePlan.started = true
     const event: GameEvent = {
       id: 'signal-workflow', defId: 'signalFault', title: '信号故障', desc: '',
       target: { stationIdx, dir: 0 }, timeoutAt: s.time + 100, answered: false, level: 'major',
@@ -1648,6 +1756,7 @@ function terminalReusesVehicleAndReturnsAtClosing(): boolean {
   train.nextStopIdx = terminal
   train.pos = stationStopPosition(s, terminal, 0) - 0.25
   train.speed = 20
+  train.state = 'run'
   stepSimulation(s, 0.1)
   if (train.turnbackPhase !== null || !train.toDepot || train.depotMovement !== 'inbound' || train.dir !== 0) return false
   for (let i = 0; i < 400 && s.trains.some((item) => item.num === num); i++) stepSimulation(s, 0.5)
@@ -1690,6 +1799,7 @@ function automaticTurnbackRespectsManualControl(): boolean {
   train.nextStopIdx = stationIdx
   train.pos = stationStopPosition(s, stationIdx, 0) - 0.25
   train.speed = 20
+  train.state = 'run'
   stepSimulation(s, 0.1)
   applyAction(s, { type: 'setTurnbackMode', stationIdx, mode: 'manual' })
   stepSimulation(s, 12)
@@ -1742,6 +1852,7 @@ function incidentReleasePreservesStoredTrain(): boolean {
   train.nextStopIdx = stationIdx
   train.pos = stationStopPosition(s, stationIdx, 0) - 0.25
   train.speed = 20
+  train.state = 'run'
   stepSimulation(s, 0.1)
   stepSimulation(s, 11)
   applyAction(s, { type: 'operateTurnbackRoute', stationIdx })
@@ -1787,6 +1898,7 @@ check(loopRunsBothDirections(), '4号线内外圈应从两座车库按相反方�
 check(visualSectionDistanceRepeatsBlocks(), '每个闭塞应使用固定显示长度，多闭塞站间只增加闭塞份数')
 check(intervalSignalsFollowProtectedBlocks(), '每个内部闭塞边界应有独立双向区间信号并支持人工控制')
 check(intervalRedStopsAtItsOwnLamp(), '区间红灯应只受下一闭塞控制，并让正反向列车停在本架信号前')
+check(followerReachesEntryInsteadOfFreezingBetweenSignals(), '后车越过区间灯后应继续停到入站信号，不得停在两灯之间')
 check(turnbackSidingAndInterlockingWork(), '小交路应经过独立存放线，并以互斥道岔进路闭锁冲突正线信号')
 check(peakDispatchAlternatesShortTurns(), '高峰发车应按全程车、小交路车交替编排，并使用靠近终点的折返点')
 check(singleSidingUsesOneApproachDirection(), '单一折返存放线应只从较远一端编排小交路，避免对向进路顶牛')
