@@ -143,7 +143,7 @@ export function stepTrain(
         train.state = 'held'
         return
       }
-      // 停站时长按游戏时钟计：30 秒停站在 3× 时钟下应在 10 秒现实时间内完成。
+      // 停站时长按游戏时钟计：20 秒停站在 3× 时钟下约 6.7 秒现实时间。
       const previousDwell = train.dwellT
       train.dwellT -= dt * TIME_SCALE
       const doorCloseAt = train.dwellTotal * 0.35

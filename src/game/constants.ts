@@ -5,10 +5,11 @@ export const SHIFT_END = 22 * 3600 + 30 * 60
 export const ACCEL = 1.1
 export const DECEL = 1.3
 export const DEFAULT_SPACING_KM = 1.6
-// 停站与乘降时长均以游戏秒为单位。
-export const BASE_DWELL = 30
-export const INTERCHANGE_DWELL = 45
-export const TERMINUS_DWELL = 60
+// 停站与乘降时长均以游戏秒为单位。终点站与普通站相同。
+// 数值比原 30/45/60 各少 10 秒，并取 0.6 秒仿真步长的整数倍，避免每站积下晚点。
+export const BASE_DWELL = 19.8
+export const INTERCHANGE_DWELL = 34.8
+export const TERMINUS_DWELL = BASE_DWELL
 export const SKIP_DWELL = 12
 export const BOARD_RATE = 18
 export const ALIGHT_RATE = 20
@@ -20,7 +21,7 @@ export const BLOCK_LEN = 800
 export const TRAIN_LEN = 140
 export const DEPOT_APPROACH = 240
 // 折返作业时长（游戏秒）：清客、道岔进路、存放线换端。出线后的站台停站另计。
-export const TURNBACK_CLEAR_SECONDS = 30
+export const TURNBACK_CLEAR_SECONDS = 20
 export const TURNBACK_ROUTE_SECONDS = 20
 export const TURNBACK_CHANGE_SECONDS = 60
 export const MAX_DWELL = 60

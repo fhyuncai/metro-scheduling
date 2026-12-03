@@ -43,7 +43,7 @@ import {
   turnbackTrainVisibleOnTrack,
   turnbackWaitingReason,
 } from '../game/turnbacks'
-import { plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
+import { fleetNeedsShortTurn, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
 import { depotWaitingReason, trainWaitingReason } from '../game/operations'
 
 // 站点高度正好容纳一列车；这些值也用于信号闭锁的站台范围判定。
@@ -389,7 +389,7 @@ export default function Board({
     if (t.turnbackPhase === 'terminal') return '终点换端中'
     if (t.turnbackAt !== null) return t.turnbackPhase
       ? '中间折返中'
-      : `${t.scheduledShortTurn ? '高峰小交路' : '计划'}至${s.line!.stations[t.turnbackAt].name}折返`
+      : `${t.scheduledShortTurn ? '小交路' : '计划'}至${s.line!.stations[t.turnbackAt].name}折返`
     if (t.overrideEnabled) return '超驰控制'
     if (t.fault) return t.fault.label
     if (t.hold !== 'none') return '调度扣停'
@@ -477,7 +477,8 @@ export default function Board({
   const depotNextServiceLabel = (depot: DepotState) => {
     const dir: Dir = depot.id === 0 ? 0 : 1
     const target = defaultPeakTurnbackStation(s.line!, dir)
-    const shortTurn = target !== null && effectiveDepotHeadwayMin(s, depot.id) <= 4 &&
+    const shortTurn = target !== null &&
+      fleetNeedsShortTurn(s, dir, effectiveDepotHeadwayMin(s, depot.id), s.clock) &&
       depot.nextDepartureShortTurn
     const destinationIdx = shortTurn ? target : dir === 0 ? n - 1 : 0
     return `${shortTurn ? '小交路' : '全程'}至${s.line!.stations[destinationIdx].name}`
@@ -836,7 +837,7 @@ export default function Board({
               <span>终到</span>
               <b>
                 {s.line!.stations[train.destinationIdx]?.name ?? '—'}
-                {train.scheduledShortTurn ? '（高峰小交路）' : ''}
+                {train.scheduledShortTurn ? '（小交路）' : ''}
               </b>
             </div>
             <div>

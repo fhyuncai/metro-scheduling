@@ -68,7 +68,7 @@ import {
   stepTurnbacks,
   turnbackFacility,
 } from './turnbacks'
-import { assignServicePlan, depotHasPendingOriginTrain, planDepotTrain, plannedArrivalAt, selectScheduledTurnback } from './servicePlan'
+import { assignServicePlan, depotHasPendingOriginTrain, depotServiceHeadwayMin, planDepotTrain, plannedArrivalAt, selectScheduledTurnback } from './servicePlan'
 import { seedOpeningService } from './opening'
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v))
@@ -527,7 +527,7 @@ function arrive(s: GameState, t: TrainState) {
       return
     }
 
-    // 停站时长：终点站最长，换乘站次之，其余按基础时长。
+    // 停站时长：终点站与普通站相同，换乘站更长。
     const baseDwell = isTerminus
       ? TERMINUS_DWELL
       : transferCount(s.line!.stations[i].tr) >= 1
@@ -733,7 +733,7 @@ function launchFromDepot(s: GameState, depotId: DepotId): boolean {
   const [vehicle] = depot.ready.splice(vehicleIdx, 1)
   spawnDir(s, depotId, vehicle.num, scheduledTurnbackForDeparture(s, depotId))
   depot.lastDispatchAt = s.time
-  s.nextDep[depotId] = s.time + effectiveDepotHeadwayMin(s, depotId) * 60 / TIME_SCALE
+  s.nextDep[depotId] = s.time + depotServiceHeadwayMin(s, depotId) * 60 / TIME_SCALE
   depot.nextDispatchAt = s.nextDep[depotId]
   syncFleet(s)
   return true
@@ -752,7 +752,7 @@ function stepAutoDispatch(s: GameState) {
   }
   for (const depotId of [0, 1] as DepotId[]) {
     const depot = s.depots[depotId]
-    const h = effectiveDepotHeadwayMin(s, depotId)
+    const h = depotServiceHeadwayMin(s, depotId)
     if (s.clock >= s.endAt && !s.lastDepartureSent[depotId]) {
       if (launchFromDepot(s, depotId)) {
         s.lastDepartureSent[depotId] = true
@@ -849,7 +849,7 @@ function spawnDir(s: GameState, depotId: DepotId, num: number, scheduledTurnback
     returnReason: null,
     statusNote: scheduledTurnbackAt === null
       ? '列车正从车库驶出'
-      : `高峰小交路，终到${s.line!.stations[scheduledTurnbackAt].name}`,
+      : `小交路，终到${s.line!.stations[scheduledTurnbackAt].name}`,
     hold: 'none',
     heldUntil: 0,
     departAt: s.clock,
@@ -1459,7 +1459,7 @@ export function applyAction(s: GameState, a: Action): GameState {
       if (s.clock < s.endAt) {
         for (const depot of s.depots) {
           depot.lastDispatchAt ??= s.time
-          depot.nextDispatchAt = depot.lastDispatchAt + effectiveHeadwayMin(s) * 60 / TIME_SCALE
+          depot.nextDispatchAt = depot.lastDispatchAt + depotServiceHeadwayMin(s, depot.id) * 60 / TIME_SCALE
           s.nextDep[depot.id] = depot.nextDispatchAt
         }
       }
@@ -1473,7 +1473,7 @@ export function applyAction(s: GameState, a: Action): GameState {
       const depot = s.depots[a.depotId]
       depot.dispatchStrategy = a.strategy
       depot.lastDispatchAt ??= s.time
-      depot.nextDispatchAt = depot.lastDispatchAt + effectiveDepotHeadwayMin(s, a.depotId) * 60 / TIME_SCALE
+      depot.nextDispatchAt = depot.lastDispatchAt + depotServiceHeadwayMin(s, a.depotId) * 60 / TIME_SCALE
       s.nextDep[a.depotId] = depot.nextDispatchAt
       addLog(
         s,

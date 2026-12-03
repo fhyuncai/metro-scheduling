@@ -1,4 +1,5 @@
 import {
+  BASE_DWELL,
   DEPOT_APPROACH,
   SHIFT_START,
   TERMINUS_DWELL,
@@ -15,6 +16,7 @@ import {
   RETURN_DEPARTURE_AFTER_ENTER_SECONDS,
   SIDING_RELEASE_AFTER_ARRIVAL,
   advanceShortTurnFlag,
+  fleetNeedsShortTurn,
   assignServicePlan,
   depotApproachDistance,
   desiredServiceFleet,
@@ -28,7 +30,7 @@ import type { DepotId, Dir, GameState, TrainServicePlan, TrainState } from './ty
 
 // 回库后的计划整备。实车回库仍用随机整备，开局运行图取常见的 3 个运营分钟。
 const DEPOT_TURNAROUND_GAME_SECONDS = 3 * 60
-const PLATFORM_DWELL_SECONDS = 30
+const PLATFORM_DWELL_SECONDS = BASE_DWELL
 
 interface TripPlan {
   originIdx: number
@@ -203,7 +205,7 @@ export function seedOpeningService(s: GameState) {
       loop,
       clock: at,
       endAt: s.endAt,
-      headwayMin: headway,
+      shortTurns: fleetNeedsShortTurn(s, depotId, headway, at),
       target,
       peakActive: sim.peakActive,
       nextShort: sim.nextShort,
@@ -444,8 +446,8 @@ export function seedOpeningService(s: GameState) {
     }
   }
 
-  // 5:20 的布车和之后每次出库用的都是时刻表间隔。高峰把间隔收到 4 分钟以内时，
-  // bookShortTurn 会交替编排区间车；平峰只发全程。
+  // 5:20 的布车和之后每次出库用的都是时刻表间隔。运用车跑不完全程周转时，
+  // 只从一个方向一班全程、一班小交路地循环；车够、另一方向和平峰都只发全程。
   const openingDepart = 5 * 3600 + 25 * 60
   const headwaySec = headwayMin(scenario, SHIFT_START) * 60
   {
@@ -611,7 +613,7 @@ function placeDuty(
     train.stopIdx = duty.plan.originIdx
     train.nextStopIdx = duty.plan.originIdx
     train.statusNote = duty.scheduledShortTurn
-      ? `高峰小交路，终到${s.line!.stations[duty.destinationIdx].name}`
+      ? `小交路，终到${s.line!.stations[duty.destinationIdx].name}`
       : '列车正从车库驶出'
   } else if (state.type === 'run') {
     const distance = sectionRunDistance(s, state.fromIdx, state.toIdx, duty.dir)
@@ -626,7 +628,7 @@ function placeDuty(
     train.nextStopIdx = state.toIdx
     train.departAt = state.t0
     train.statusNote = duty.scheduledShortTurn
-      ? `高峰小交路，终到${s.line!.stations[duty.destinationIdx].name}`
+      ? `小交路，终到${s.line!.stations[duty.destinationIdx].name}`
       : '正常运行'
   } else if (state.type === 'dwell') {
     train.pos = stationStopPosition(s, state.idx, duty.dir)

@@ -25,26 +25,25 @@ export function stationDwellSeconds(s: GameState, stationIdx: number): number {
 
 export function sectionHeadwayMin(s: GameState, stationIdx: number, dir: Dir): number {
   const h = effectiveDepotHeadwayMin(s, dir)
-  if (s.line!.loop) return h
-  const target = h <= 4 ? defaultPeakTurnbackStation(s.line!, dir) : null
-  const beyondShortTurn = target !== null && (dir === 0 ? stationIdx > target : stationIdx < target)
-  let frequency = 1 / (h * (beyondShortTurn ? 2 : 1))
-  const reverseDir: Dir = dir === 0 ? 1 : 0
-  const reverseHeadway = effectiveDepotHeadwayMin(s, reverseDir)
-  const reverseTarget = reverseHeadway <= 4 ? defaultPeakTurnbackStation(s.line!, reverseDir) : null
-  // 对向始发的小交路换端后成为本方向接续车，也纳入该区段的服务频率。
-  if (reverseTarget !== null && (dir === 0 ? stationIdx >= reverseTarget : stationIdx <= reverseTarget)) {
-    frequency += 1 / (reverseHeadway * 2)
+  const service = s.line!.loop ? null : shortTurnService(s)
+  if (!service) return h
+  if (dir === service.dir) {
+    const beyond = service.dir === 0 ? stationIdx > service.target : stationIdx < service.target
+    return beyond ? service.outerMin : service.innerMin
   }
-  return 1 / frequency
+  const covered = service.dir === 0 ? stationIdx <= service.target : stationIdx >= service.target
+  if (!covered) return service.reverseMin
+  // 回程与对向全程在折返点以内交会。对向若按两倍间隔发车，这里回到小交路间隔。
+  if (Math.abs(service.reverseMin - service.outerMin) < 1e-6) return service.innerMin
+  return 1 / (1 / service.reverseMin + 1 / service.outerMin)
 }
 
 // 存放线从清客结束、进路办理起占用，到出线进路走完释放。
-// 清客 30 + 进线 20 + 换端 60 + 出线 20 = 130 游戏秒（相对到达）。
+// 清客 20 + 进线 20 + 换端 60 + 出线 20 = 120 游戏秒（相对到达）。
 export const SIDING_HOLD_SECONDS = TURNBACK_ROUTE_SECONDS + TURNBACK_CHANGE_SECONDS + TURNBACK_ROUTE_SECONDS
 export const SIDING_RELEASE_AFTER_ARRIVAL = TURNBACK_CLEAR_SECONDS + SIDING_HOLD_SECONDS
-// 驶入存放线后，planTurnbackDeparture 把站台发车定在 110 游戏秒后（换端、出线、再停站）。
-export const RETURN_DEPARTURE_AFTER_ENTER_SECONDS = 110
+// 驶入存放线后，站台发车在换端、出线，再按普通站停站之后。
+export const RETURN_DEPARTURE_AFTER_ENTER_SECONDS = TURNBACK_CHANGE_SECONDS + TURNBACK_ROUTE_SECONDS + BASE_DWELL
 
 export function depotApproachDistance(s: GameState, depotId: DepotId): number {
   const origin = s.depots[depotId].stationIdx
@@ -82,6 +81,88 @@ export function predictStationArrival(
     prev = next
   }
   return at
+}
+
+// 计划整备取开局运行图的 3 个运营分钟。实车回库仍按随机整备。
+const PLANNED_TURNAROUND_SECONDS = 3 * 60
+// 全程只比运用车少一两列时仍跑全程。再少才开小交路，避免外段间隔放大一倍却几乎换不来内段收益。
+const SHORT_TURN_EXTRA_TRAINS = 2
+const roundTripCache = new Map<string, number>()
+const shortCycleCache = new Map<string, number>()
+
+function terminalLegSeconds(s: GameState, dir: Dir): number {
+  const origin = s.depots[dir].stationIdx
+  const terminal = dir === 0 ? s.stations.length - 1 : 0
+  const far: DepotId = dir === 0 ? 1 : 0
+  const approach = plannedRunSeconds(s, depotApproachDistance(s, dir))
+  const inbound = plannedRunSeconds(s, depotApproachDistance(s, far))
+  const run = predictStationArrival(s, origin, dir, 0, terminal)
+  return approach + TERMINUS_DWELL + run + TERMINUS_DWELL + inbound + PLANNED_TURNAROUND_SECONDS
+}
+
+// 一列全程车从一端车库发出，到在对端整备好再发出，再跑回来，才完成一次周转。
+export function fullRoundTripSeconds(s: GameState): number {
+  const key = s.line!.id
+  const cached = roundTripCache.get(key)
+  if (cached !== undefined) return cached
+  const result = terminalLegSeconds(s, 0) + terminalLegSeconds(s, 1)
+  roundTripCache.set(key, result)
+  return result
+}
+
+export function shortTurnCycleSeconds(s: GameState, dir: Dir, target: number): number {
+  const key = `${s.line!.id}:${dir}:${target}`
+  const cached = shortCycleCache.get(key)
+  if (cached !== undefined) return cached
+  const origin = s.depots[dir].stationIdx
+  const approach = plannedRunSeconds(s, depotApproachDistance(s, dir))
+  const outbound = predictStationArrival(s, origin, dir, 0, target)
+  const backDir: Dir = dir === 0 ? 1 : 0
+  const back = predictStationArrival(s, target, backDir, 0, origin)
+  const inbound = plannedRunSeconds(s, depotApproachDistance(s, dir))
+  const reverse = TURNBACK_CLEAR_SECONDS + TURNBACK_ROUTE_SECONDS + RETURN_DEPARTURE_AFTER_ENTER_SECONDS
+  const result = approach + TERMINUS_DWELL + outbound + reverse + back + TERMINUS_DWELL + inbound + PLANNED_TURNAROUND_SECONDS
+  shortCycleCache.set(key, result)
+  return result
+}
+
+// 运用车按全程周转维持不了该方向的目标间隔时，才从既定的一个方向开小交路。
+export function fleetNeedsShortTurn(s: GameState, dir: Dir, headwayMin: number, clock: number): boolean {
+  if (s.line!.loop || clock >= s.endAt || !(headwayMin > 0)) return false
+  if (defaultPeakTurnbackStation(s.line!, dir) === null) return false
+  return fullRoundTripSeconds(s) > (s.line!.fleet.service + SHORT_TURN_EXTRA_TRAINS) * headwayMin * 60
+}
+
+interface ShortTurnService {
+  dir: Dir
+  target: number
+  innerMin: number
+  outerMin: number
+  reverseMin: number
+}
+
+// 小交路与全程一班隔一班。折返点以内每班都到，间隔可以短于把同样的车全部跑全程；
+// 折返点以外只有全程车。对向车库只接到全程车，发车间隔不短于两倍。
+export function shortTurnService(s: GameState): ShortTurnService | null {
+  if (s.line!.loop) return null
+  const dir: Dir = defaultPeakTurnbackStation(s.line!, 0) !== null ? 0 : 1
+  const target = defaultPeakTurnbackStation(s.line!, dir)
+  if (target === null) return null
+  const headway = effectiveDepotHeadwayMin(s, dir)
+  if (!fleetNeedsShortTurn(s, dir, headway, s.clock)) return null
+  const other: Dir = dir === 0 ? 1 : 0
+  const fleet = Math.max(1, s.line!.fleet.service)
+  const innerBest = (fullRoundTripSeconds(s) + shortTurnCycleSeconds(s, dir, target)) / 2 / fleet / 60
+  const innerMin = Math.max(headway, innerBest)
+  const outerMin = innerMin * 2
+  const reverseMin = Math.max(effectiveDepotHeadwayMin(s, other), outerMin)
+  return { dir, target, innerMin, outerMin, reverseMin }
+}
+
+export function depotServiceHeadwayMin(s: GameState, depotId: DepotId): number {
+  const service = s.line!.loop ? null : shortTurnService(s)
+  if (!service) return effectiveDepotHeadwayMin(s, depotId)
+  return depotId === service.dir ? service.innerMin : service.reverseMin
 }
 
 // 运行图与开局回放使用正线仿真的制动曲线和到标条件，计入低速对标的时间。
@@ -150,14 +231,14 @@ export function advanceShortTurnFlag(input: {
   loop: boolean
   clock: number
   endAt: number
-  headwayMin: number
+  shortTurns: boolean
   target: number | null
   peakActive: boolean
   nextShort: boolean
   arrivalIfShort: number | null
   sidingFreeAt: number
 }): { peakActive: boolean; nextShort: boolean; target: number | null } {
-  const peak = !input.loop && input.clock < input.endAt && input.target !== null && input.headwayMin <= 4
+  const peak = !input.loop && input.clock < input.endAt && input.shortTurns && input.target !== null
   let peakActive = input.peakActive
   let nextShort = input.nextShort
   if (peak !== peakActive) {
@@ -179,11 +260,12 @@ export function selectScheduledTurnback(s: GameState, depotId: DepotId, earliest
   const earliest = earliestDeparture ?? s.clock + plannedRunSeconds(s, depotApproachDistance(s, depotId)) + TERMINUS_DWELL
   const departureAt = reserveOriginDeparture(s, depotId, earliest)
   const arrival = target === null ? null : predictStationArrival(s, depot.stationIdx, depotId, departureAt, target)
+  const headwayMin = effectiveDepotHeadwayMin(s, depotId)
   const decision = advanceShortTurnFlag({
     loop: !!s.line!.loop,
     clock: s.clock,
     endAt: s.endAt,
-    headwayMin: effectiveDepotHeadwayMin(s, depotId),
+    shortTurns: fleetNeedsShortTurn(s, depotId, headwayMin, s.clock),
     target,
     peakActive: depot.peakShortTurnActive,
     nextShort: depot.nextDepartureShortTurn,
@@ -197,7 +279,7 @@ export function selectScheduledTurnback(s: GameState, depotId: DepotId, earliest
 
 export function reserveOriginDeparture(s: GameState, depotId: DepotId, earliest: number): number {
   const depot = s.depots[depotId]
-  const h = effectiveDepotHeadwayMin(s, depotId) * 60
+  const h = depotServiceHeadwayMin(s, depotId) * 60
   const pending = s.trains.flatMap((train) => train.state !== 'out' && !train.toDepot && train.servicePlan?.originIdx === depot.stationIdx &&
     train.servicePlan.dir === depotId ? [train.servicePlan.departureAt] : [])
   const last = Math.max(...pending,
@@ -290,7 +372,15 @@ export function desiredServiceFleet(s: GameState): number {
   const h0 = effectiveDepotHeadwayMin(s, 0) * 60
   const h1 = effectiveDepotHeadwayMin(s, 1) * 60
   const fleet = s.line!.loop ? Math.ceil(cycle / h0) + Math.ceil(cycle / h1) : Math.ceil(cycle / Math.min(h0, h1))
-  return Math.max(2, Math.min(s.fleet.max, fleet + 2))
+  const legacy = Math.max(2, Math.min(s.fleet.max, fleet + 2))
+  if (s.line!.loop) return legacy
+  const shortDir: Dir = defaultPeakTurnbackStation(s.line!, 0) !== null ? 0 : 1
+  const shortTarget = defaultPeakTurnbackStation(s.line!, shortDir)
+  const shortHeadway = effectiveDepotHeadwayMin(s, shortDir)
+  if (shortTarget === null || !fleetNeedsShortTurn(s, shortDir, shortHeadway, s.clock)) return legacy
+  // 车不够跑全程时，按全程与小交路各一半的平均周转配车，才能把折返点以内维持在目标间隔。
+  const mixed = Math.ceil((fullRoundTripSeconds(s) + shortTurnCycleSeconds(s, shortDir, shortTarget)) / 2 / (shortHeadway * 60))
+  return Math.max(2, Math.min(s.fleet.max, mixed + 2))
 }
 
 export function stationUpcomingTrains(s: GameState, stationIdx: number, dir: Dir) {

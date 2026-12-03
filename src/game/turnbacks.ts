@@ -1,4 +1,4 @@
-import { TIME_SCALE, TRAIN_LEN, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
+import { BASE_DWELL, TIME_SCALE, TRAIN_LEN, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
 import { stationStopPosition } from './geometry'
 import { turnbackStationIndexes } from './infrastructure'
 import { planTurnbackDeparture } from './servicePlan'
@@ -171,8 +171,8 @@ export function cancelTurnbackPlan(s: GameState, train: TrainState): boolean {
   train.scheduledShortTurn = false
   if (train.state === 'turnback') {
     train.state = 'dwell'
-    train.dwellT = 30
-    train.dwellTotal = 30
+    train.dwellT = BASE_DWELL
+    train.dwellTotal = BASE_DWELL
     train.statusNote = '已取消折返，恢复载客运行'
   } else {
     train.statusNote = train.fault
@@ -190,8 +190,8 @@ function finishTurnbackOnPlatform(s: GameState, train: TrainState) {
   train.turnbackReadyAt = 0
   train.pos = stationStopPosition(s, train.stopIdx, train.dir)
   train.nextStopIdx = train.stopIdx
-  train.dwellT = 30
-  train.dwellTotal = 30
+  train.dwellT = BASE_DWELL
+  train.dwellTotal = BASE_DWELL
   train.departAt = s.clock
   train.lastArrival = s.time
   train.lastBoard = 0
