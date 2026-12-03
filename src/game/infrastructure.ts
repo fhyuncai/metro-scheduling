@@ -64,7 +64,7 @@ export function turnbackStationIndexes(line: LineDef): number[] {
 }
 
 // 小交路是单向循环，存放线不两端共用。多个折返站时只取靠近下行终点的一座，
-// 并且只从距该站较远的一端发车：车不够跑全程时，全程与小交路一班隔一班，换端后沿对向返回。
+// 并且只从距该站较远的一端发车。默认平峰在全程间隔正中加开区间车；更密时只有车不够才改走小交路。
 // 另一方向不另排小交路，避免折返接续再作为全程车插进本方向。
 export function defaultPeakTurnbackStation(line: LineDef, dir: 0 | 1): number | null {
   const stationIdx = turnbackStationIndexes(line).at(-1)

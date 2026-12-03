@@ -35,7 +35,7 @@ export const LINES: LineDef[] = [
     color: '#F00030',
     cruise: kmh(80),
     cap: 1860,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 46, reserve: 4 },
     stations: [
       P('富锦路'),
       P('友谊西路'),
@@ -74,7 +74,7 @@ export const LINES: LineDef[] = [
     color: '#90D800',
     cruise: kmh(80),
     cap: 1860,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 60, reserve: 4 },
     stations: [
       P('蟠祥路·国家会计学院'),
       P('国家会展中心|~17'),
@@ -116,7 +116,7 @@ export const LINES: LineDef[] = [
     color: '#F0D800',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 50, reserve: 4 },
     stations: [
       P('江杨北路'),
       P('铁力路'),
@@ -156,7 +156,7 @@ export const LINES: LineDef[] = [
     color: '#6030A8',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 46, reserve: 4 },
     loop: true,
     stations: [
       P('宜山路|3,9'),
@@ -194,7 +194,7 @@ export const LINES: LineDef[] = [
     color: '#904890',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 28, reserve: 4 },
     note: '采用主线（莘庄—奉贤新城）',
     stations: [
       P('莘庄|1'),
@@ -221,7 +221,7 @@ export const LINES: LineDef[] = [
     color: '#D80060',
     cruise: kmh(80),
     cap: 1200,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 42, reserve: 4 },
     stations: [
       P('港城路|10'),
       P('外高桥保税区北'),
@@ -260,7 +260,7 @@ export const LINES: LineDef[] = [
     color: '#FF6000',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 52, reserve: 4 },
     stations: [
       P('美兰湖'),
       P('罗南新村'),
@@ -304,7 +304,7 @@ export const LINES: LineDef[] = [
     color: '#00A8F0',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 48, reserve: 4 },
     stations: [
       P('市光路'),
       P('嫩江路'),
@@ -345,7 +345,7 @@ export const LINES: LineDef[] = [
     color: '#60C0F0',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 64, reserve: 4 },
     stations: [
       P('曹路'),
       P('民雷路'),
@@ -391,7 +391,7 @@ export const LINES: LineDef[] = [
     color: '#C0A8D8',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 52, reserve: 4 },
     note: '采用主线（基隆路—虹桥火车站），未含航中路支线',
     stations: [
       P('基隆路'),
@@ -437,7 +437,7 @@ export const LINES: LineDef[] = [
     color: '#781830',
     cruise: kmh(100),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 54, reserve: 4 },
     note: '采用主线（嘉定新城—迪士尼），未含花桥/嘉定北支线',
     stations: [
       P('嘉定新城'),
@@ -479,7 +479,7 @@ export const LINES: LineDef[] = [
     color: '#007860',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 52, reserve: 4 },
     stations: [
       P('七莘路'),
       P('虹莘路'),
@@ -522,7 +522,7 @@ export const LINES: LineDef[] = [
     color: '#F090D8',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 50, reserve: 4 },
     stations: [
       P('金运路'),
       P('金沙江西路'),
@@ -564,7 +564,7 @@ export const LINES: LineDef[] = [
     color: '#787800',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 48, reserve: 4 },
     stations: [
       P('封浜'),
       P('乐秀路'),
@@ -605,7 +605,7 @@ export const LINES: LineDef[] = [
     color: '#C0A890',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 48, reserve: 4 },
     stations: [
       P('顾村公园|7'),
       P('锦秋路'),
@@ -646,7 +646,7 @@ export const LINES: LineDef[] = [
     color: '#30D8C0',
     cruise: kmh(120),
     cap: 1200,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 30, reserve: 4 },
     spacing: 3.2,
     note: '市郊快线，站间距较大',
     stations: [
@@ -672,7 +672,7 @@ export const LINES: LineDef[] = [
     color: '#A87860',
     cruise: kmh(100),
     cap: 1200,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 30, reserve: 4 },
     stations: [
       P('西岑'),
       P('东方绿舟'),
@@ -697,7 +697,7 @@ export const LINES: LineDef[] = [
     color: '#D8A860',
     cruise: kmh(80),
     cap: 1500,
-    fleet: { service: 72, reserve: 12 },
+    fleet: { service: 54, reserve: 4 },
     stations: [
       P('康文路'),
       P('呼兰路|1'),
@@ -738,7 +738,7 @@ export const LINES: LineDef[] = [
     color: '#999999',
     cruise: kmh(60),
     cap: 600,
-    fleet: { service: 51, reserve: 9 },
+    fleet: { service: 10, reserve: 2 },
     spacing: 1.3,
     note: '胶轮APM制式，编组较小',
     stations: [

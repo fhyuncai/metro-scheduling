@@ -41,7 +41,7 @@ import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts } from '../src/game/infrastructure'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack } from '../src/game/turnbacks'
-import { assignServicePlan, fullRoundTripSeconds, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
+import { assignServicePlan, depotServiceHeadwayMin, fullRoundTripSeconds, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
 
 function advanceClockTo(s: GameState, time: number) {
@@ -292,16 +292,22 @@ function realSectionBlockCountsAreApplied(): boolean {
 }
 
 function fleetCountsAreExplicitlyExpanded(): boolean {
+  const expectedFleet: Record<string, [number, number]> = {
+    '1': [46, 4], '2': [60, 4], '3': [50, 4], '4': [46, 4], '5': [28, 4],
+    '6': [42, 4], '7': [52, 4], '8': [48, 4], '9': [64, 4], '10': [52, 4],
+    '11': [54, 4], '12': [52, 4], '13': [50, 4], '14': [48, 4], '15': [48, 4],
+    '16': [30, 4], '17': [30, 4], '18': [54, 4], pujiang: [10, 2],
+  }
   return LINES.every((line) => {
     const s = initGame({ lineId: line.id, scenarioId: 'weekday' })
-    const expectedService = line.id === 'pujiang' ? 51 : 72
-    const expectedReserve = line.id === 'pujiang' ? 9 : 12
+    const [expectedService, expectedReserve] = expectedFleet[line.id]
     const totalVehicles = s.trains.length + s.depots.reduce(
       (total, depot) => total + depot.ready.length + depot.repairs.length,
       0,
     )
     return line.fleet.service === expectedService && line.fleet.reserve === expectedReserve &&
-      s.fleet.max === expectedService && totalVehicles === expectedService + expectedReserve
+      s.fleet.max === expectedService && line.fleet.service % 2 === 0 &&
+      totalVehicles === expectedService + expectedReserve
   })
 }
 
@@ -572,7 +578,7 @@ function turnbackSidingAndInterlockingWork(): boolean {
 function peakDispatchAlternatesShortTurns(): boolean {
   const s = initGame({ lineId: '2', scenarioId: 'weekday' })
   const target = defaultPeakTurnbackStation(s.line!, 0)
-  // 早高峰 3 分钟时 72 列运用车跑得完全程，只发全程。车不够时才一班隔一班。
+  // 早高峰 3 分钟时运用车跑得完全程，只发全程。车不够时才一班隔一班。
   s.clock = 8 * 3600
   s.depots[0].peakShortTurnActive = true
   s.depots[0].nextDepartureShortTurn = true
@@ -612,8 +618,9 @@ function peakDispatchAlternatesShortTurns(): boolean {
     s.depots[0].nextDepartureShortTurn = true
     applyAction(s, { type: 'dispatchDepot', depotId: 0 })
     const offPeakTrain = s.trains.at(-1)!
-    if (offPeakTrain.scheduledShortTurn || offPeakTrain.turnbackAt !== null ||
-      offPeakTrain.destinationIdx !== s.line!.stations.length - 1) return false
+    // 默认策略、时刻表 7 分钟时，下一班是插在全程正中的区间车。
+    if (!offPeakTrain.scheduledShortTurn || offPeakTrain.turnbackAt !== target ||
+      offPeakTrain.destinationIdx !== target) return false
     // 另一方向不进入这条存放线，即使车不够、标志位要求小交路，也保持全程。
     s.clock = 8 * 3600
     s.line!.fleet.service = 40
@@ -936,8 +943,8 @@ function rushHourWindowsAreCorrect(): boolean {
 function firstDispatchUsesOpeningHeadway(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'peak' })
   // 早高峰从 06:00 接入时，已经按同一张时刻表从 5:20 开到现在，下一班接在最近一次发车之后。
-  const headwaySeconds = (headwayMin('peak', s.clock) * 60) / TIME_SCALE
   return s.depots.every((depot) => {
+    const headwaySeconds = (depotServiceHeadwayMin(s, depot.id) * 60) / TIME_SCALE
     const expected = (depot.lastDispatchAt ?? s.time) + headwaySeconds
     return depot.nextDispatchAt > s.time && Math.abs(depot.nextDispatchAt - expected) < 0.05
   })
@@ -990,14 +997,23 @@ function openingPlacementsFollowTimetable(): boolean {
     (total, depot) => total + depot.ready.length + depot.repairs.length, 0,
   )
   if (fleet !== weekday.line!.fleet.service + weekday.line!.fleet.reserve) return false
-  const expectedDispatch = weekday.time + (depart + planned - weekday.clock) / TIME_SCALE
-  if (weekday.depots.some((depot) => Math.abs(depot.nextDispatchAt - expectedDispatch) > 0.05)) return false
+  const shortDir = defaultPeakTurnbackStation(weekday.line!, 0) !== null ? 0 : 1
+  const expectedDispatch = (depotId: 0 | 1) => {
+    const gap = depotId === shortDir ? planned / 2 : planned
+    return weekday.time + (depart + gap - weekday.clock) / TIME_SCALE
+  }
+  if (weekday.depots.some((depot) => Math.abs(depot.nextDispatchAt - expectedDispatch(depot.id)) > 0.05)) return false
+  if (!weekday.depots[shortDir].peakShortTurnActive || !weekday.depots[shortDir].nextDepartureShortTurn) return false
+  if (weekday.depots[shortDir === 0 ? 1 : 0].nextDepartureShortTurn) return false
   const before = weekday.trains.length
   weekday.trains = []
   stepSimulation(weekday, 1)
-  if (weekday.trains.length !== 0 || weekday.depots.some((depot) => Math.abs(
-    (depot.nextDispatchAt - (depot.lastDispatchAt ?? weekday.time)) * TIME_SCALE - planned,
-  ) > 1)) return false
+  const gapSeconds = (depotId: 0 | 1) => {
+    const depot = weekday.depots[depotId]
+    return (depot.nextDispatchAt - (depot.lastDispatchAt ?? weekday.time)) * TIME_SCALE
+  }
+  if (weekday.trains.length !== 0 || Math.abs(gapSeconds(shortDir) - planned / 2) > 1 ||
+    Math.abs(gapSeconds(shortDir === 0 ? 1 : 0) - planned) > 1) return false
   const fresh = initGame({ lineId: '1', scenarioId: 'weekday' })
   fresh.eventCooldownUntil = Infinity
   stepSimulation(fresh, (depart - fresh.clock) / TIME_SCALE - 1)
@@ -1015,10 +1031,11 @@ function openingPlacementsFollowTimetable(): boolean {
   const fulls = peak.trains.filter((train) => !train.scheduledShortTurn && !train.toDepot)
   if (!peak.trains.some((train) => train.dir === 0) || !peak.trains.some((train) => train.dir === 1)) return false
   if (!sameDirTrainsSeparated(peak) || fulls.length === 0) return false
-  const fullMin = fullRoundTripSeconds(peak) / peak.fleet.max / 60
-  if (fullMin > headwayMin('peak', peak.clock)) {
-    if (shorts.length === 0) return false
-    if (shorts.some((train) => train.destinationIdx !== defaultPeakTurnbackStation(peak.line!, train.dir))) return false
+  const peakHeadway = headwayMin('peak', peak.clock)
+  const turnback = defaultPeakTurnbackStation(peak.line!, 0)
+  if (peakHeadway >= 6) {
+    if (turnback === null || shorts.length === 0) return false
+    if (shorts.some((train) => train.dir !== 0 || train.destinationIdx !== turnback || train.turnbackAt !== turnback)) return false
   } else if (shorts.length !== 0) return false
   if (fulls.some((train) => train.destinationIdx !== (train.dir === 0 ? peak.stations.length - 1 : 0))) return false
 
@@ -1849,7 +1866,7 @@ function sectionalPlansSurvivePeakChanges(): boolean {
   s.trains = [train]
   const target = defaultPeakTurnbackStation(s.line!, 0)!
   const stationIdx = s.stations.length - 2
-  // 72 列运用车维持得了全程 3 分钟，折返点内外都按时刻表。
+  // 运用车维持得了全程 3 分钟，折返点内外都按时刻表。
   if (sectionHeadwayMin(s, target, 0) !== 3 || sectionHeadwayMin(s, stationIdx, 0) !== 3) return false
   s.depots.forEach((depot) => { depot.dispatchStrategy = 'continuous' })
   const fullMin = fullRoundTripSeconds(s) / s.fleet.max / 60
@@ -1881,7 +1898,8 @@ function sectionalPlansSurvivePeakChanges(): boolean {
     s.stats.arrivals === 1 && s.stats.punctual === 1 && train.delayMin < 0.01
   s.clock = 10 * 3600
   s.depots.forEach((depot) => { depot.dispatchStrategy = 'default' })
-  return keptPlan && sectionHeadwayMin(s, stationIdx, 0) === 7
+  // 默认 7 分钟：折返点以内 3.5，以外仍是全程 7 分钟。
+  return keptPlan && sectionHeadwayMin(s, target, 0) === 3.5 && sectionHeadwayMin(s, stationIdx, 0) === 7
 }
 
 function terminalReusesVehicleAndReturnsAtClosing(): boolean {
@@ -2035,7 +2053,7 @@ check(offpeakDispatchUsesActualDepartures(), '平峰发车计划固定，自动�
 check(depotStrategiesCanDiffer(), '两端车库可分别设置默认、平峰、高峰或不间断发车策略')
 check(offPeakDemandReductionPrioritizesHubs(), '平峰客流增长略微降低，且大站降幅更大')
 check(realSectionBlockCountsAreApplied(), '按实际相对站距为各站间配置1至4个闭塞')
-check(fleetCountsAreExplicitlyExpanded(), '各线路运营与备用车辆应按明确数量增加至原来的1.5倍')
+check(fleetCountsAreExplicitlyExpanded(), '各线路运用车按全程3分钟配齐，备用车只留几列')
 check(TRAIN_MOVE_SCALE === 3, '列车物理移动倍率调整为3')
 check(turnbackCapabilitiesAreMarked(), '1至18号线公开运营实例中的小交路与分段运营折返点已标记')
 check(loopRunsBothDirections(), '4号线内外圈应从两座车库按相反方向运行')
@@ -2044,7 +2062,7 @@ check(intervalSignalsFollowProtectedBlocks(), '每个内部闭塞边界应有独
 check(intervalRedStopsAtItsOwnLamp(), '区间红灯应只受下一闭塞控制，并让正反向列车停在本架信号前')
 check(followerReachesEntryInsteadOfFreezingBetweenSignals(), '后车越过区间灯后应继续停到入站信号，不得停在两灯之间')
 check(turnbackSidingAndInterlockingWork(), '小交路应经过独立存放线，并以互斥道岔进路闭锁冲突正线信号')
-check(peakDispatchAlternatesShortTurns(), '运用车不够跑全程时才一班全程、一班小交路，车够和平峰以及另一方向都只发全程')
+check(peakDispatchAlternatesShortTurns(), '默认7分钟在全程之间加开区间车；早高峰车够时只发全程，车不够才交替，另一方向始终全程')
 check(singleSidingUsesOneApproachDirection(), '小交路只从一个方向进入一个折返站，存放线不两端共用')
 check(scheduledShortTurnReturnsToTerminal(), '计划小交路应整备1分钟，完成既定折返后返回对应方向终点')
 check(turnaroundDurationVariesInGameMinutes(), '整备时间按运营分钟在短整备和长整备范围内浮动')

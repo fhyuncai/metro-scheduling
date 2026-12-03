@@ -16,10 +16,12 @@ import {
   RETURN_DEPARTURE_AFTER_ENTER_SECONDS,
   SIDING_RELEASE_AFTER_ARRIVAL,
   advanceShortTurnFlag,
-  fleetNeedsShortTurn,
   assignServicePlan,
   depotApproachDistance,
+  depotServiceHeadwayMin,
   desiredServiceFleet,
+  midpointShortTurn,
+  scheduledShortTurns,
   integrateRunProgress,
   plannedRunSeconds,
   predictStationArrival,
@@ -173,16 +175,38 @@ export function seedOpeningService(s: GameState) {
       pushEvent({ at: state.t1, kind: 0, token: duty.token, depotId: 0, dutyId: duty.id })
     }
   }
-  const nextLeave = (last: number) => {
+  const gapMin = (depotId: DepotId, at: number) => {
+    const saved = s.clock
+    s.clock = at
+    try {
+      return depotServiceHeadwayMin(s, depotId)
+    } finally {
+      s.clock = saved
+    }
+  }
+  const nextLeave = (last: number, depotId: DepotId) => {
+    const gapSeconds = (at: number) => gapMin(depotId, at) * 60
+    const initial = gapSeconds(last)
+    const straight = last + initial
+    // 间隔不变时直接顺延。过 6 分钟门槛时区间车插入会停，再按到点时刻重找。
+    if (Math.abs(gapSeconds(straight) - initial) < 1e-4) return straight
     let lo = last
     let hi = last + 40 * 60
     for (let i = 0; i < 56; i++) {
       const mid = (lo + hi) / 2
-      if (mid >= last + headwayMin(scenario, mid) * 60) hi = mid
+      if (mid >= last + gapSeconds(mid)) hi = mid
       else lo = mid
     }
-    // 二分会停在间隔边界之前一点点。接续车与车库事件同时刻时，必须让接续车先占槽。
-    return Math.max(hi, last + headwayMin(scenario, hi) * 60)
+    const guess = Math.max(hi, last + gapSeconds(hi))
+    if (guess + 1e-3 >= last + gapSeconds(guess)) return guess
+    let cursor = last
+    const limit = last + 40 * 60
+    while (cursor < limit) {
+      const need = last + gapSeconds(cursor)
+      if (cursor + 1e-6 >= need) return cursor
+      cursor = need > cursor ? Math.min(need, cursor + 30) : cursor + 0.6
+    }
+    return limit
   }
   const fleetLimit = (at: number) => {
     const saved = s.clock
@@ -196,7 +220,7 @@ export function seedOpeningService(s: GameState) {
   const bookShortTurn = (depotId: DepotId, at: number, earliest: number) => {
     const sim = sims[depotId]
     const headway = headwayMin(scenario, at)
-    const originDepart = Math.max(earliest, sim.lastOrigin + headway * 60)
+    const originDepart = Math.max(earliest, sim.lastOrigin + gapMin(depotId, at) * 60)
     const target = defaultPeakTurnbackStation(s.line!, depotId)
     const arrival = target === null
       ? null
@@ -205,7 +229,7 @@ export function seedOpeningService(s: GameState) {
       loop,
       clock: at,
       endAt: s.endAt,
-      shortTurns: fleetNeedsShortTurn(s, depotId, headway, at),
+      shortTurns: scheduledShortTurns(s, depotId, headway, at),
       target,
       peakActive: sim.peakActive,
       nextShort: sim.nextShort,
@@ -282,7 +306,7 @@ export function seedOpeningService(s: GameState) {
       const physical = stationDwellSeconds(s, idx)
       const ready = at + physical
       // 环线没有终点站。回到车库所在站时按当前间隔接续；间隔拉大后多出来的车回库。
-      const slot = Math.max(ready, nextLeave(sims[duty.dir].lastDispatch))
+      const slot = Math.max(ready, nextLeave(sims[duty.dir].lastDispatch, duty.dir))
       if (at >= s.endAt || (serviceCount() > fleetLimit(at) && slot > ready + 1)) {
         arm(duty, { type: 'inbound-dwell', t0: at, t1: at + TERMINUS_DWELL, idx, depotId: duty.dir })
         return
@@ -316,7 +340,7 @@ export function seedOpeningService(s: GameState) {
         sims[duty.dir].lastService = Math.max(sims[duty.dir].lastService, at)
         if (duty.plan.trip > 1) {
           sims[duty.dir].lastDispatch = at
-          scheduleDepot(duty.dir, nextLeave(at))
+          scheduleDepot(duty.dir, nextLeave(at, duty.dir))
         }
       }
       duty.plan.started = true
@@ -361,7 +385,7 @@ export function seedOpeningService(s: GameState) {
     duties.push(duty)
     arm(duty, duty.state)
     sims[depotId].lastDispatch = at
-    scheduleDepot(depotId, nextLeave(at))
+    scheduleDepot(depotId, nextLeave(at, depotId))
   }
   const onDuty = (duty: Duty, at: number) => {
     const state = duty.state
@@ -446,8 +470,8 @@ export function seedOpeningService(s: GameState) {
     }
   }
 
-  // 5:20 的布车和之后每次出库用的都是时刻表间隔。运用车跑不完全程周转时，
-  // 只从一个方向一班全程、一班小交路地循环；车够、另一方向和平峰都只发全程。
+  // 5:20 的布车仍按时刻表间隔均匀停站，全部全程，统一 5:25 发车。
+  // 默认策略且间隔不少于 6 分钟时，发小交路的那端下一班在正中加开区间车。
   const openingDepart = 5 * 3600 + 25 * 60
   const headwaySec = headwayMin(scenario, SHIFT_START) * 60
   {
@@ -518,7 +542,13 @@ export function seedOpeningService(s: GameState) {
         arm(duty, duty.state)
       }
       sims[depotId].lastDispatch = openingDepart
-      scheduleDepot(depotId, nextLeave(openingDepart))
+      scheduleDepot(depotId, nextLeave(openingDepart, depotId))
+    }
+    for (const depotId of [0, 1] as DepotId[]) {
+      const headway = headwayMin(scenario, openingDepart)
+      if (!midpointShortTurn(s, depotId, headway, openingDepart)) continue
+      sims[depotId].peakActive = true
+      sims[depotId].nextShort = true
     }
   }
   for (let guard = 0; guard < 200000 && heap.length; guard++) {

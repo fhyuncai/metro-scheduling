@@ -43,7 +43,7 @@ import {
   turnbackTrainVisibleOnTrack,
   turnbackWaitingReason,
 } from '../game/turnbacks'
-import { fleetNeedsShortTurn, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
+import { plannedArrivalAt, scheduledShortTurns, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
 import { depotWaitingReason, trainWaitingReason } from '../game/operations'
 
 // 站点高度正好容纳一列车；这些值也用于信号闭锁的站台范围判定。
@@ -478,7 +478,7 @@ export default function Board({
     const dir: Dir = depot.id === 0 ? 0 : 1
     const target = defaultPeakTurnbackStation(s.line!, dir)
     const shortTurn = target !== null &&
-      fleetNeedsShortTurn(s, dir, effectiveDepotHeadwayMin(s, depot.id), s.clock) &&
+      scheduledShortTurns(s, dir, effectiveDepotHeadwayMin(s, depot.id), s.clock) &&
       depot.nextDepartureShortTurn
     const destinationIdx = shortTurn ? target : dir === 0 ? n - 1 : 0
     return `${shortTurn ? '小交路' : '全程'}至${s.line!.stations[destinationIdx].name}`

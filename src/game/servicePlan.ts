@@ -87,6 +87,8 @@ export function predictStationArrival(
 const PLANNED_TURNAROUND_SECONDS = 3 * 60
 // 全程只比运用车少一两列时仍跑全程。再少才开小交路，避免外段间隔放大一倍却几乎换不来内段收益。
 const SHORT_TURN_EXTRA_TRAINS = 2
+// 默认策略下，时刻表间隔达到这一档（平峰常见 7 分钟）时，在两班全程正中加开一班区间车。
+const MIDPOINT_HEADWAY_MIN = 6
 const roundTripCache = new Map<string, number>()
 const shortCycleCache = new Map<string, number>()
 
@@ -133,6 +135,18 @@ export function fleetNeedsShortTurn(s: GameState, dir: Dir, headwayMin: number, 
   return fullRoundTripSeconds(s) > (s.line!.fleet.service + SHORT_TURN_EXTRA_TRAINS) * headwayMin * 60
 }
 
+// 默认策略、时刻表间隔不少于 6 分钟时，全程仍按该间隔，两班之间加开一班区间车。
+export function midpointShortTurn(s: GameState, dir: Dir, headwayMin: number, clock: number): boolean {
+  if (s.line!.loop || clock >= s.endAt || headwayMin < MIDPOINT_HEADWAY_MIN) return false
+  const strategy = s.depots[dir].dispatchStrategy ?? s.headwayStrategy
+  if (strategy !== 'default') return false
+  return defaultPeakTurnbackStation(s.line!, dir) !== null
+}
+
+export function scheduledShortTurns(s: GameState, dir: Dir, headwayMin: number, clock: number): boolean {
+  return midpointShortTurn(s, dir, headwayMin, clock) || fleetNeedsShortTurn(s, dir, headwayMin, clock)
+}
+
 interface ShortTurnService {
   dir: Dir
   target: number
@@ -141,16 +155,27 @@ interface ShortTurnService {
   reverseMin: number
 }
 
-// 小交路与全程一班隔一班。折返点以内每班都到，间隔可以短于把同样的车全部跑全程；
-// 折返点以外只有全程车。对向车库只接到全程车，发车间隔不短于两倍。
+// 小交路与全程一班隔一班，只从一个方向发。折返点以外只有全程车。
+// 默认平峰：全程间隔不变，区间车插在正中，折返点以内约为一半。对向车库只接到全程车。
+// 车不够跑全程时：折返点以内可以短于把同样的车全部跑全程，以外约为两倍。
 export function shortTurnService(s: GameState): ShortTurnService | null {
   if (s.line!.loop) return null
   const dir: Dir = defaultPeakTurnbackStation(s.line!, 0) !== null ? 0 : 1
   const target = defaultPeakTurnbackStation(s.line!, dir)
   if (target === null) return null
   const headway = effectiveDepotHeadwayMin(s, dir)
-  if (!fleetNeedsShortTurn(s, dir, headway, s.clock)) return null
   const other: Dir = dir === 0 ? 1 : 0
+  if (midpointShortTurn(s, dir, headway, s.clock)) {
+    const outerMin = headway
+    return {
+      dir,
+      target,
+      innerMin: headway / 2,
+      outerMin,
+      reverseMin: Math.max(effectiveDepotHeadwayMin(s, other), outerMin),
+    }
+  }
+  if (!fleetNeedsShortTurn(s, dir, headway, s.clock)) return null
   const fleet = Math.max(1, s.line!.fleet.service)
   const innerBest = (fullRoundTripSeconds(s) + shortTurnCycleSeconds(s, dir, target)) / 2 / fleet / 60
   const innerMin = Math.max(headway, innerBest)
@@ -265,7 +290,7 @@ export function selectScheduledTurnback(s: GameState, depotId: DepotId, earliest
     loop: !!s.line!.loop,
     clock: s.clock,
     endAt: s.endAt,
-    shortTurns: fleetNeedsShortTurn(s, depotId, headwayMin, s.clock),
+    shortTurns: scheduledShortTurns(s, depotId, headwayMin, s.clock),
     target,
     peakActive: depot.peakShortTurnActive,
     nextShort: depot.nextDepartureShortTurn,
@@ -377,9 +402,10 @@ export function desiredServiceFleet(s: GameState): number {
   const shortDir: Dir = defaultPeakTurnbackStation(s.line!, 0) !== null ? 0 : 1
   const shortTarget = defaultPeakTurnbackStation(s.line!, shortDir)
   const shortHeadway = effectiveDepotHeadwayMin(s, shortDir)
-  if (shortTarget === null || !fleetNeedsShortTurn(s, shortDir, shortHeadway, s.clock)) return legacy
-  // 车不够跑全程时，按全程与小交路各一半的平均周转配车，才能把折返点以内维持在目标间隔。
-  const mixed = Math.ceil((fullRoundTripSeconds(s) + shortTurnCycleSeconds(s, shortDir, shortTarget)) / 2 / (shortHeadway * 60))
+  if (shortTarget === null || !scheduledShortTurns(s, shortDir, shortHeadway, s.clock)) return legacy
+  // 区间车与全程各一半。默认平峰的目标是时刻表间隔的一半，车不够时目标就是该间隔。
+  const innerSeconds = midpointShortTurn(s, shortDir, shortHeadway, s.clock) ? shortHeadway * 30 : shortHeadway * 60
+  const mixed = Math.ceil((fullRoundTripSeconds(s) + shortTurnCycleSeconds(s, shortDir, shortTarget)) / 2 / innerSeconds)
   return Math.max(2, Math.min(s.fleet.max, mixed + 2))
 }
 
