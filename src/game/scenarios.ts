@@ -112,8 +112,23 @@ export function strategyHeadwayMin(strategy: HeadwayStrategy, baseMin: number): 
 }
 
 // 当前生效的目标发车间隔（游戏分钟）。
-export function effectiveHeadwayMin(s: { cfg: { scenarioId: string } | null; clock: number; headwayStrategy: HeadwayStrategy }): number {
-  return strategyHeadwayMin(s.headwayStrategy, headwayMin(s.cfg!.scenarioId, s.clock))
+export function effectiveHeadwayMin(s: {
+  cfg: { scenarioId: string } | null
+  clock: number
+  headwayStrategy: HeadwayStrategy
+  depots?: { dispatchStrategy?: HeadwayStrategy; scheduledHeadwayMin?: number }[]
+}): number {
+  const timetable = headwayMin(s.cfg!.scenarioId, s.clock)
+  // 排定的维持间隔只盖过清晨的短间隔，09:00 后回到时刻表，晚高峰不再被开班计划压住。
+  if (s.headwayStrategy === 'default' && s.depots?.length && s.clock < 9 * 3600) {
+    const planned = s.depots
+      .filter((depot) => (depot.dispatchStrategy ?? 'default') === 'default' && depot.scheduledHeadwayMin != null)
+      .map((depot) => depot.scheduledHeadwayMin!)
+    if (planned.length === s.depots.length && planned.every((value) => timetable < value)) {
+      return Math.min(...planned)
+    }
+  }
+  return strategyHeadwayMin(s.headwayStrategy, timetable)
 }
 
 export function effectiveDepotHeadwayMin(
@@ -121,14 +136,15 @@ export function effectiveDepotHeadwayMin(
     cfg: { scenarioId: string } | null
     clock: number
     headwayStrategy: HeadwayStrategy
-    depots: { dispatchStrategy?: HeadwayStrategy }[]
+    depots: { dispatchStrategy?: HeadwayStrategy; scheduledHeadwayMin?: number }[]
   },
   depotId: number,
 ): number {
-  return strategyHeadwayMin(
-    s.depots[depotId].dispatchStrategy ?? s.headwayStrategy,
-    headwayMin(s.cfg!.scenarioId, s.clock),
-  )
+  const strategy = s.depots[depotId].dispatchStrategy ?? s.headwayStrategy
+  const timetable = headwayMin(s.cfg!.scenarioId, s.clock)
+  const planned = s.depots[depotId].scheduledHeadwayMin
+  if (strategy === 'default' && planned != null && timetable < planned && s.clock < 9 * 3600) return planned
+  return strategyHeadwayMin(strategy, timetable)
 }
 
 export function offPeakDemandScale(transferCount: number, isOffPeak: boolean): number {

@@ -36,7 +36,7 @@ import {
   trackMetersPerPixel,
   trackSectionPixelSpan,
 } from '../src/game/geometry'
-import type { GameEvent, GameState } from '../src/game/types'
+import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts } from '../src/game/infrastructure'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack } from '../src/game/turnbacks'
@@ -96,9 +96,6 @@ function reachesStationAtZeroSpeed(): boolean {
 function depotLifecycleWorks(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
   // 开班首班停在站台。这里另组一列出库车，避免首班车干扰回库流程断言。
-  const outbound = s.trains[0]
-  const other = s.trains.find((train) => train !== outbound) ?? outbound
-  s.trains = outbound === other ? [outbound] : [outbound, other]
   const totalAtStart =
     s.trains.length +
     s.depots[0].ready.length +
@@ -106,6 +103,9 @@ function depotLifecycleWorks(): boolean {
     s.depots[0].repairs.length +
     s.depots[1].repairs.length
   if (s.depots.length !== 2 || totalAtStart <= s.fleet.max || s.depots[0].ready.length === 0) return false
+  const outbound = s.trains[0]
+  const other = s.trains.find((train) => train !== outbound) ?? outbound
+  s.trains = outbound === other ? [outbound] : [outbound, other]
 
   outbound.depotMovement = 'outbound'
   outbound.state = 'run'
@@ -323,13 +323,15 @@ function loopRunsBothDirections(): boolean {
   const s = initGame({ lineId: '4', scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
   s.depots.forEach((depot) => { depot.ready = [] })
-  const inner = s.trains.find((train) => train.dir === 0)
-  const outer = s.trains.find((train) => train.dir === 1)
+  const inner = s.trains.find((train) => train.dir === 0 && train.servicePlan?.originIdx === 0)
+  const outer = s.trains.find((train) => train.dir === 1 && train.servicePlan?.originIdx === s.stations.length - 1)
   const depart = 5 * 3600 + 25 * 60
+  const outerOrigin = s.stations.length - 1
   if (!inner || !outer || inner.depotMovement !== null || outer.depotMovement !== null) return false
   if (inner.state !== 'dwell' || outer.state !== 'dwell') return false
-  if (inner.servicePlan?.originIdx !== 0 || outer.servicePlan?.originIdx !== 0) return false
+  if (inner.servicePlan?.originIdx !== 0 || outer.servicePlan?.originIdx !== outerOrigin) return false
   if (inner.servicePlan.departureAt !== depart || outer.servicePlan?.departureAt !== depart) return false
+  if (inner.dwellT <= inner.dwellTotal * 0.35 || outer.dwellT <= outer.dwellTotal * 0.35) return false
   if (s.fleet.max % 2 !== 0) return false
   stepSimulation(s, 1)
   if (inner.state !== 'dwell' || outer.state !== 'dwell') return false
@@ -569,6 +571,10 @@ function turnbackSidingAndInterlockingWork(): boolean {
 function peakDispatchAlternatesShortTurns(): boolean {
   const s = initGame({ lineId: '2', scenarioId: 'weekday' })
   const target = defaultPeakTurnbackStation(s.line!, 0)
+  // 开班维持间隔大于 4 分钟，不编排小交路。这里改回短间隔，检查交替本身。
+  s.depots[0].scheduledHeadwayMin = undefined
+  s.depots[0].peakShortTurnActive = true
+  s.depots[0].nextDepartureShortTurn = true
   if (target === null || s.trains.some((train) => train.turnbackAt !== null)) return false
   s.trains.forEach((train) => { train.state = 'out' })
   applyAction(s, { type: 'dispatchDepot', depotId: 0 })
@@ -669,7 +675,10 @@ function scheduledDispatchLeavesOnTimeWhenOriginClear(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
   s.trains = []
-  s.depots.forEach((depot) => { depot.lastDispatchAt = s.time - 3 * 60 / TIME_SCALE })
+  s.depots.forEach((depot) => {
+    const headwayReal = effectiveDepotHeadwayMin(s, depot.id) * 60 / TIME_SCALE
+    depot.lastDispatchAt = s.time - headwayReal
+  })
   s.nextDep = [s.time, s.time]
   s.depots[0].nextDispatchAt = s.time
   s.depots[1].nextDispatchAt = s.time
@@ -877,39 +886,51 @@ function sameDirTrainsSeparated(s: GameState): boolean {
 function openingPlacementsFollowTimetable(): boolean {
   const weekday = initGame({ lineId: '1', scenarioId: 'weekday' })
   weekday.eventCooldownUntil = Infinity
-  const depart = 5 * 3600 + 30 * 60
-  const fuji = weekday.trains.find((train) => train.dir === 0 && train.servicePlan?.originIdx === 0)
-  const railway = weekday.trains.find((train) => train.dir === 0 && train.servicePlan?.originIdx === 12)
-  const xinzhuang = weekday.trains.find((train) => train.dir === 1 && train.servicePlan?.originIdx === weekday.stations.length - 1)
-  if (!fuji || !railway || !xinzhuang || weekday.trains.length !== 3) return false
+  const depart = 5 * 3600 + 25 * 60
+  const planned = headwayMin('weekday', 9 * 3600) * 60
+  const morning = headwayMin('weekday', weekday.clock) * 60
+  if (!(planned > morning)) return false
+  const doorsOpen = (train: TrainState) =>
+    train.state === 'dwell' && train.dwellTotal > 0 && train.dwellT > train.dwellTotal * 0.35
+  const byDir = (s: GameState, dir: 0 | 1) =>
+    s.trains.filter((train) => train.dir === dir).sort((a, b) => a.stopIdx - b.stopIdx)
+  const down = byDir(weekday, 0)
+  const up = byDir(weekday, 1)
+  if (down.length < 2 || up.length < 2) return false
+  if (!down.some((train) => train.stopIdx === 0) || !up.some((train) => train.stopIdx === weekday.stations.length - 1)) return false
   if (weekday.trains.some((train) =>
     train.depotMovement !== null || train.state !== 'dwell' || train.pos <= -DEPOT_APPROACH ||
     train.scheduledShortTurn || train.turnbackAt !== null ||
-    train.servicePlan?.started !== false || train.servicePlan.departureAt !== depart,
+    !doorsOpen(train) ||
+    train.servicePlan?.started !== false || train.servicePlan.departureAt !== depart ||
+    train.destinationIdx !== (train.dir === 0 ? weekday.stations.length - 1 : 0),
   )) return false
-  if (fuji.destinationIdx !== weekday.stations.length - 1 || railway.destinationIdx !== weekday.stations.length - 1) return false
-  if (xinzhuang.destinationIdx !== 0 || !sameDirTrainsSeparated(weekday)) return false
+  if (!sameDirTrainsSeparated(weekday)) return false
+  const span = (trains: TrainState[]) =>
+    Math.abs(trains[trains.length - 1].stopIdx - trains[0].stopIdx)
+  if (span(down) < weekday.stations.length * 0.4 || span(up) < weekday.stations.length * 0.4) return false
   const fleet = weekday.trains.length + weekday.depots.reduce(
     (total, depot) => total + depot.ready.length + depot.repairs.length, 0,
   )
   if (fleet !== weekday.line!.fleet.service + weekday.line!.fleet.reserve) return false
-  const headway = headwayMin('weekday', weekday.clock) * 60
-  const expectedDispatch = weekday.time + (depart + headway - weekday.clock) / TIME_SCALE
+  const expectedDispatch = weekday.time + (depart + planned - weekday.clock) / TIME_SCALE
   if (weekday.depots.some((depot) => Math.abs(depot.nextDispatchAt - expectedDispatch) > 0.05)) return false
-  stepSimulation(weekday, (depart - weekday.clock) / TIME_SCALE - 1)
-  if (weekday.trains.length !== 3 || weekday.trains.some((train) => train.servicePlan?.started)) return false
-  stepSimulation(weekday, 3)
-  if (weekday.trains.length !== 3 || weekday.trains.some((train) => !train.servicePlan?.started)) return false
-  stepSimulation(weekday, headway / TIME_SCALE)
-  if (weekday.trains.length <= 3) return false
+  const before = weekday.trains.length
+  weekday.trains = []
+  stepSimulation(weekday, 1)
+  if (weekday.trains.length !== 0 || weekday.depots.some((depot) => Math.abs(
+    (depot.nextDispatchAt - (depot.lastDispatchAt ?? weekday.time)) * TIME_SCALE - planned,
+  ) > 1)) return false
+  const fresh = initGame({ lineId: '1', scenarioId: 'weekday' })
+  fresh.eventCooldownUntil = Infinity
+  stepSimulation(fresh, (depart - fresh.clock) / TIME_SCALE - 1)
+  if (fresh.trains.length !== before || fresh.trains.some((train) => train.servicePlan?.started)) return false
+  stepSimulation(fresh, 3)
+  if (fresh.trains.length !== before || fresh.trains.some((train) => !train.servicePlan?.started)) return false
 
-  const suburban = initGame({ lineId: '16', scenarioId: 'weekday' })
-  const intermediate = suburban.trains.filter((train) => {
-    const origin = train.servicePlan?.originIdx
-    return origin !== undefined && origin !== 0 && origin !== suburban.stations.length - 1 &&
-      train.state === 'dwell' && train.servicePlan?.started === false
-  })
-  if (intermediate.length < 2) return false
+  const line18 = initGame({ lineId: '18', scenarioId: 'weekday' })
+  if (byDir(line18, 0).length < 3 || byDir(line18, 1).length < 3) return false
+  if (span(byDir(line18, 0)) < line18.stations.length * 0.4 || span(byDir(line18, 1)) < line18.stations.length * 0.4) return false
 
   const peak = initGame({ lineId: '2', scenarioId: 'peak' })
   const shorts = peak.trains.filter((train) => train.scheduledShortTurn)
@@ -933,7 +954,11 @@ function openingPlacementsFollowTimetable(): boolean {
 function busySidingKeepsShortTurnPending(): boolean {
   const s = initGame({ lineId: '2', scenarioId: 'weekday' })
   const target = defaultPeakTurnbackStation(s.line!, 0)
-  if (target === null || !s.depots[0].nextDepartureShortTurn) return false
+  // 开班车库按维持间隔排表，不交替小交路。这里单独打开 3 分钟下的小交路旗标。
+  s.depots[0].scheduledHeadwayMin = undefined
+  s.depots[0].peakShortTurnActive = true
+  s.depots[0].nextDepartureShortTurn = true
+  if (target === null) return false
   const occupant = s.trains[0]
   s.trains = [occupant]
   occupant.state = 'turnback'
@@ -1076,29 +1101,24 @@ function eventLogRecordsResolution(): boolean {
 function stationsOpenBeforeFirstTrain(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
-  // 起点站开局即开站；仍要等最早一班到达前 20 分钟才开站的车站先不积累客流。
-  if (s.demandOpenAt[0][0] > s.clock) return false
-  let station = -1
+  // 开班列车已经铺在区间上，各站按最早一班到达前 20 分钟开站；铺满后开局时站已开放。
   for (let i = 0; i < s.stations.length; i++) {
-    const openAt = s.demandOpenAt[i][0]
-    if (openAt <= s.clock) continue
-    let earliest: number | null = null
-    for (const train of s.trains) {
-      if (train.dir !== 0) continue
-      const at = train.servicePlan?.arrivals[i]
-      if (at == null) continue
-      if (earliest === null || at < earliest) earliest = at
+    for (const dir of [0, 1] as const) {
+      let earliest: number | null = null
+      for (const train of s.trains) {
+        if (train.dir !== dir || train.toDepot || train.state === 'out') continue
+        const at = train.servicePlan?.arrivals[i]
+        if (at == null) continue
+        if (earliest === null || at < earliest) earliest = at
+      }
+      const expected = (earliest ?? s.clock) - 20 * 60
+      if (Math.abs(s.demandOpenAt[i][dir] - expected) > 1e-6) return false
     }
-    if (earliest === null || Math.abs(earliest - openAt - 20 * 60) > 1e-6) return false
-    station = i
-    break
   }
-  if (station < 0) return false
-  const beforeOpening = (s.demandOpenAt[station][0] - s.clock) / TIME_SCALE - 1
-  stepSimulation(s, beforeOpening)
-  if (s.stations[station].wait[0] !== 0) return false
-  stepSimulation(s, 2)
-  return s.stations[station].wait[0] > 0
+  if (s.demandOpenAt[0][0] > s.clock) return false
+  stepSimulation(s, 1)
+  const parked = s.trains.find((train) => train.dir === 0 && train.stopIdx === 0 && train.state === 'dwell')
+  return s.stations[0].wait[0] > 0 || (parked?.pax ?? 0) > 0
 }
 
 function slowZonesExpire(): boolean {
@@ -1567,7 +1587,7 @@ function signalFailureRequiresDispatch(): boolean {
     train.nextStopIdx = stationIdx
     train.pos = stationStopPosition(s, stationIdx, 0)
     train.dwellT = 0
-    // 开局首班车要等到公布时刻才请求发车。这里测的是已经可以发车的列车。
+    // 开局列车要等到排定的 5:25 才请求发车。这里测的是已经可以发车的列车。
     if (train.servicePlan) train.servicePlan.started = true
     const event: GameEvent = {
       id: 'signal-workflow', defId: 'signalFault', title: '信号故障', desc: '',
@@ -1712,7 +1732,10 @@ const check = (cond: boolean, msg: string) => {
 function sectionalPlansSurvivePeakChanges(): boolean {
   const s = initGame({ lineId: '2', scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
-  s.depots.forEach((depot) => { depot.ready = [] })
+  s.depots.forEach((depot) => {
+    depot.ready = []
+    depot.scheduledHeadwayMin = undefined
+  })
   const train = s.trains[0]
   s.trains = [train]
   s.depots[1].dispatchStrategy = 'offpeak'

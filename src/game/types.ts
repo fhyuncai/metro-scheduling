@@ -315,6 +315,8 @@ export interface DepotState {
   id: DepotId
   stationIdx: number
   dispatchStrategy?: HeadwayStrategy
+  // 开班排表写定的车库间隔（游戏分钟）。只在时刻表短间隔更密时生效，不随区间车辆数变化。
+  scheduledHeadwayMin?: number
   ready: DepotVehicle[]
   repairs: DepotVehicle[]
   lastDispatchAt?: number
