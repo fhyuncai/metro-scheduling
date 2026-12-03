@@ -1,4 +1,4 @@
-import { ACCEL, BLOCK_LEN, DECEL, DEPOT_APPROACH, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
+import { BLOCK_LEN, DEPOT_APPROACH, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
 import {
   departureSignalStopAdvance,
   stationStopPosition,
@@ -12,19 +12,8 @@ import {
   requestDepartureSignal,
   stationSignalLimit,
 } from './signals'
+import { BRAKE_DECEL, reachedStoppingPoint, speedTowardLimit, stationBrakeSpeed } from './trainMotion'
 import type { Dir, GameState, LogEntry, TrainState } from './types'
-
-// 列车位移按 TRAIN_MOVE_SCALE 倍加速后，制动曲线需按同一倍率换算，
-// 才能保证同样的距离内平滑停车（巡航限速不变）。
-const BRAKE_DECEL = DECEL / TRAIN_MOVE_SCALE
-
-// 停车点要算上这一步会驶过的距离：求出的速度走完本步后仍落在制动曲线上。
-// 只按当前剩余距离开方时，大步长下会带着十几公里撞上到站点再被截成 0。
-function stationBrakeSpeed(distance: number, dt: number): number {
-  if (distance <= 0) return 0
-  const lag = DECEL * dt
-  return Math.max(0, -lag + Math.sqrt(lag * lag + 2 * BRAKE_DECEL * distance))
-}
 
 export interface TrainOperations {
   arrive: (train: TrainState) => void
@@ -269,9 +258,7 @@ export function stepTrain(
       }
       vmax = Math.max(0, vmax)
 
-      if (train.speed < vmax) train.speed = Math.min(vmax, train.speed + ACCEL * dt)
-      else if (train.speed > vmax) train.speed = Math.max(vmax, train.speed - DECEL * dt)
-      train.speed = Math.max(0, train.speed)
+      train.speed = speedTowardLimit(train.speed, vmax, dt)
 
       if (train.hold === 'now' && train.speed <= 0.2) {
         train.speed = 0
@@ -327,8 +314,7 @@ export function stepTrain(
         train.statusNote = '前方闭塞红灯停车'
         return
       }
-      // 0.6m 是到站容差，不能在曲线速度还没降下来时提前截成 0。
-      if (step >= distance || (distance <= 0.6 && train.speed <= 0.4)) {
+      if (reachedStoppingPoint(distance, step, train.speed)) {
         if (depotMovement === 'inbound') {
           train.pos = target
           operations.enterDepot(train)

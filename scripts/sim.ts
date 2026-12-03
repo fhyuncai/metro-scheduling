@@ -4,6 +4,7 @@ import {
   BLOCK_LEN,
   DEPOT_APPROACH,
   MAX_DWELL,
+  MAX_SUBSTEP,
   MEDICAL_DWELL,
   SHIFT_END,
   SHIFT_START,
@@ -40,7 +41,7 @@ import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts } from '../src/game/infrastructure'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack } from '../src/game/turnbacks'
-import { assignServicePlan, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
+import { assignServicePlan, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
 
 function advanceClockTo(s: GameState, time: number) {
@@ -709,6 +710,51 @@ function arrivalSpeedIsLow(): boolean {
     if (t.state === 'dwell') return prev <= 6
   }
   return false
+}
+
+function unobstructedTrainsKeepSchedule(): boolean {
+  const cases = [
+    ['18', 0, MAX_SUBSTEP, 2],
+    ['16', 1, MAX_SUBSTEP, 2],
+    ['4', 1, MAX_SUBSTEP, 2],
+    ['9', 0, 1 / 60, 45],
+  ] as const
+  for (const [lineId, dir, dt, tolerance] of cases) {
+    const s = initGame({ lineId, scenarioId: 'weekday' })
+    const train = s.trains.find((candidate) => candidate.dir === dir)!
+    const origin = s.depots[dir].stationIdx
+    const loop = !!s.line!.loop
+    const terminal = dir === 0 ? s.stations.length - 1 : 0
+    const expectedStops = s.stations.length - (loop ? 0 : 1)
+    s.trains = [train]
+    s.eventCooldownUntil = Infinity
+    s.depots.forEach((depot) => { depot.ready = [] })
+    s.demandOpenAt = s.stations.map(() => [Infinity, Infinity])
+    for (const station of s.stations) {
+      station.wait[dir] = 0
+      station.lastArrival[dir] = s.time - 120
+    }
+    train.state = 'dwell'
+    train.depotMovement = null
+    train.stopIdx = origin
+    train.nextStopIdx = origin
+    train.destinationIdx = terminal
+    train.pos = stationStopPosition(s, origin, dir)
+    train.dwellT = 0
+    train.speed = 0
+    train.pax = 0
+    assignServicePlan(s, train, origin, s.clock, loop ? 'loop' : 'full')
+
+    for (let elapsed = 0; elapsed < 7200 / TIME_SCALE && s.stats.arrivals < expectedStops; elapsed += dt) {
+      const previousStop = train.stopIdx
+      stepSimulation(s, dt)
+      if (train.stopIdx === previousStop) continue
+      const planned = plannedArrivalAt(train, train.stopIdx)
+      if (planned === null || Math.abs(s.clock - planned) > tolerance) return false
+    }
+    if (s.stats.arrivals !== expectedStops || s.stats.punctual !== expectedStops) return false
+  }
+  return true
 }
 
 function normalDwellDoesNotExceedOneMinute(): boolean {
@@ -1954,6 +2000,7 @@ check(scheduledShortTurnReturnsToTerminal(), '计划小交路应整备1分钟，
 check(turnaroundDurationVariesInGameMinutes(), '整备时间按运营分钟在短整备和长整备范围内浮动')
 check(scheduledDispatchLeavesOnTimeWhenOriginClear(), '首站空闲时列车应在计划时刻同一仿真步发车')
 check(arrivalSpeedIsLow(), '停车前速度应平滑收敛而非瞬间归零')
+check(unobstructedTrainsKeepSchedule(), '区间畅通时列车全程准点，进站制动时间不应逐站积成晚点')
 check(normalDwellDoesNotExceedOneMinute(), '正常乘降不应因客流或车次间隔停站超过一分钟')
 check(dwellUsesGameClock(), '停站倒计时应按游戏时钟倍率推进')
 check(peakDemandStartsAtRushHourScale(), '早高峰应从高峰时刻开始，端站数十人、大站数百人候车')

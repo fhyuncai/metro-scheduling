@@ -1,7 +1,8 @@
-import { ACCEL, BASE_DWELL, DECEL, DEPOT_APPROACH, INTERCHANGE_DWELL, MAX_SUBSTEP, TERMINUS_DWELL, TIME_SCALE, TRAIN_MOVE_SCALE, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
+import { BASE_DWELL, DEPOT_APPROACH, INTERCHANGE_DWELL, MAX_SUBSTEP, TERMINUS_DWELL, TIME_SCALE, TRAIN_MOVE_SCALE, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
 import { stationStopPosition } from './geometry'
 import { defaultPeakTurnbackStation } from './infrastructure'
 import { effectiveDepotHeadwayMin } from './scenarios'
+import { reachedStoppingPoint, speedTowardLimit, stationBrakeSpeed } from './trainMotion'
 import type { DepotId, Dir, GameState, TrainServicePlan, TrainState } from './types'
 
 // 所有计划时刻使用运营时钟秒；倍率只在估算现有物理模型时换算一次。
@@ -11,17 +12,7 @@ export function plannedRunSeconds(s: GameState, distance: number): number {
   const key = `${s.line!.cruise}:${distance.toFixed(3)}`
   const cached = runningTimeCache.get(key)
   if (cached !== undefined) return cached
-  // 按同一积分步长计算无阻塞运行时间，缓存静态结果；不另设一套近似旅行速度。
-  let remaining = Math.max(0, distance)
-  let speed = 0
-  let elapsed = 0
-  while (remaining > 0.6 && elapsed < 7200) {
-    const limit = Math.min(s.line!.cruise, Math.sqrt(2 * DECEL / TRAIN_MOVE_SCALE * remaining))
-    speed = speed < limit ? Math.min(limit, speed + ACCEL * MAX_SUBSTEP)
-      : Math.max(limit, speed - DECEL * MAX_SUBSTEP)
-    remaining -= speed * MAX_SUBSTEP * TRAIN_MOVE_SCALE
-    elapsed += MAX_SUBSTEP
-  }
+  const { elapsed } = simulateRun(s.line!.cruise, distance, Infinity)
   const result = elapsed * TIME_SCALE
   runningTimeCache.set(key, result)
   return result
@@ -93,25 +84,26 @@ export function predictStationArrival(
   return at
 }
 
-// 与 plannedRunSeconds 同一套积分。elapsed 为游戏秒，返回已走行程和此刻速度。
-export function integrateRunProgress(
-  cruise: number,
-  distance: number,
-  elapsedGameSeconds: number,
-): { covered: number; speed: number } {
+// 运行图与开局回放使用正线仿真的制动曲线和到标条件，计入低速对标的时间。
+function simulateRun(cruise: number, distance: number, limitTime: number) {
   let remaining = Math.max(0, distance)
   let speed = 0
   let elapsed = 0
-  const limitTime = Math.max(0, elapsedGameSeconds) / TIME_SCALE
-  while (remaining > 0.6 && elapsed + 1e-9 < limitTime && elapsed < 7200) {
-    const limit = Math.min(cruise, Math.sqrt((2 * DECEL) / TRAIN_MOVE_SCALE * remaining))
-    speed = speed < limit ? Math.min(limit, speed + ACCEL * MAX_SUBSTEP) : Math.max(limit, speed - DECEL * MAX_SUBSTEP)
+  while (remaining > 0 && elapsed + 1e-9 < limitTime && elapsed < 7200) {
     const step = Math.min(MAX_SUBSTEP, limitTime - elapsed)
-    remaining -= speed * step * TRAIN_MOVE_SCALE
+    const limit = Math.min(cruise, stationBrakeSpeed(remaining, step))
+    speed = speedTowardLimit(speed, limit, step)
+    const advance = speed * step * TRAIN_MOVE_SCALE
     elapsed += step
+    if (reachedStoppingPoint(remaining, advance, speed)) return { covered: distance, speed: 0, elapsed }
+    remaining -= advance
   }
-  if (remaining <= 0.6) return { covered: distance, speed: 0 }
-  return { covered: Math.max(0, distance - remaining), speed }
+  return { covered: Math.max(0, distance - remaining), speed, elapsed }
+}
+
+export function integrateRunProgress(cruise: number, distance: number, elapsedGameSeconds: number) {
+  const { covered, speed } = simulateRun(cruise, distance, elapsedGameSeconds / TIME_SCALE)
+  return { covered, speed }
 }
 
 function readyGameClock(s: GameState, realReady: number): number {
