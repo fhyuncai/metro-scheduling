@@ -8,7 +8,7 @@ import {
 import {
   blockSignalStopOffset,
   entrySignalCrossDistance,
-  stationStopPosition,
+  signalLampDistance,
   trackMetersPerPixel,
 } from './geometry'
 import type {
@@ -116,14 +116,12 @@ export function blockSignal(
   )
 }
 
-function berthedOnPlatform(s: GameState, t: TrainState): boolean {
-  const onPlatform = t.state === 'dwell' || t.state === 'held' ||
-    (t.state === 'turnback' && (t.turnbackPhase === 'platform' || t.turnbackPhase === 'entering'))
-  if (!onPlatform) return false
-  const stop = stationStopPosition(s, t.stopIdx, t.dir)
-  let distance = Math.abs(t.pos - stop)
-  if (s.line!.loop) distance = Math.min(distance, s.geo!.total - distance)
-  return distance <= 1
+function hasClearedApproachBlock(s: GameState, train: TrainState): boolean {
+  if (train.state === 'out') return false
+  if (train.state === 'turnback' && train.turnbackPhase !== 'platform' && train.turnbackPhase !== 'entering') return false
+  const distance = signedDistanceFromStation(s, train, train.stopIdx, train.dir)
+  const stopOffset = signalLampDistance(s, train.stopIdx, train.dir)
+  return distance >= -stopOffset - 1 && distance <= TRAIN_LEN
 }
 
 export function trainOccupiedBlockIndexes(s: GameState, t: TrainState): number[] {
@@ -132,12 +130,13 @@ export function trainOccupiedBlockIndexes(s: GameState, t: TrainState): number[]
   const head = t.pos + (t.dir === 0 ? -EPSILON : EPSILON)
   const tail = t.pos + (t.dir === 0 ? -TRAIN_LEN : TRAIN_LEN)
   const indexes = new Set([blockIndexAt(s, head), blockIndexAt(s, tail)])
-  if (berthedOnPlatform(s, t)) {
-    const stationPos = s.geo!.km[t.stopIdx]
-    const probe = stationPos + (t.dir === 0 ? -1 : 1)
-    if (s.line!.loop || (probe >= 0 && probe < s.geo!.total)) {
-      // 已经停稳的列车由进站信号防护。来车方向闭塞出清，后方区间信号恢复绿灯。
-      indexes.delete(blockIndexAt(s, probe))
+  const stationPos = s.geo!.km[t.stopIdx]
+  const approachPos = stationPos + (t.dir === 0 ? -1 : 1)
+  if (s.line!.loop || (approachPos >= 0 && approachPos < s.geo!.total)) {
+    const approachBlock = blockIndexAt(s, approachPos)
+    if (indexes.has(approachBlock) && hasClearedApproachBlock(s, t)) {
+      // 到达停车标后由入站信号防护站台，起步时继续保持来车侧闭塞出清。
+      indexes.delete(approachBlock)
     }
   }
   return [...indexes]
@@ -188,33 +187,26 @@ function platformOccupiedByOther(
 
 function trainHasPassedSignal(s: GameState, signal: DepartureSignalState, train: TrainState): boolean {
   if (train.state !== 'run' || train.stopIdx !== signal.stationIdx) return false
-  const stationPos = s.geo!.km[signal.stationIdx]
-  let distance = signal.dir === 0 ? train.pos - stationPos : stationPos - train.pos
-  if (s.line!.loop) {
-    const total = s.geo!.total
-    distance = ((distance + total / 2) % total + total) % total - total / 2
-  }
-  return distance > 1
+  return signedDistanceFromStation(s, train, signal.stationIdx, signal.dir) > 1
 }
 
 // 入站信号位于线路图站台区域的入口边缘，而列车 pos 对应列车图形中心线。
 // 将同一套像素几何换算为线路距离，确保车头越过画面中的信号机立即转红，
 // 并保持到车尾完全离开站台区域。列车自身查询信号时会被排除，避免自锁。
 function entrySignalRange(s: GameState, stationIdx: number, dir: Dir) {
-  const total = s.geo!.total
-  const stationPos = s.geo!.km[stationIdx]
   const metersPerPixel = trackMetersPerPixel(s, stationIdx, dir)
   const entryDistance = entrySignalCrossDistance(s, stationIdx, dir)
   const clearDistance =
     (TRACK_STATION_PX / 2 + TRACK_TRAIN_PX / 2 - TRACK_TRAIN_OFFSET_PX) *
     metersPerPixel
-  return { total, stationPos, entryDistance, clearDistance }
+  return { entryDistance, clearDistance }
 }
 
-function entryRangeDistance(s: GameState, train: TrainState, stationIdx: number, dir: Dir) {
-  const { total, stationPos } = entrySignalRange(s, stationIdx, dir)
+function signedDistanceFromStation(s: GameState, train: TrainState, stationIdx: number, dir: Dir) {
+  const stationPos = s.geo!.km[stationIdx]
   let distance = dir === 0 ? train.pos - stationPos : stationPos - train.pos
   if (s.line!.loop) {
+    const total = s.geo!.total
     distance = ((distance + total / 2) % total + total) % total - total / 2
   }
   return distance
@@ -235,7 +227,7 @@ function trainOccupiesEntryRange(
   if (train.state === 'out' || train.dir !== dir) return false
   if (train.state === 'turnback' && ['stored', 'awaiting_out', 'exiting'].includes(train.turnbackPhase ?? '')) return false
   const { entryDistance, clearDistance } = entrySignalRange(s, stationIdx, dir)
-  const distance = entryRangeDistance(s, train, stationIdx, dir)
+  const distance = signedDistanceFromStation(s, train, stationIdx, dir)
   return distance >= -entryDistance - EPSILON && distance <= clearDistance + EPSILON
 }
 
@@ -249,13 +241,13 @@ function entryBlockLocked(
     ? s.trains.find((train) => train.id === exceptTrainId)
     : null
   const currentDistance = current
-    ? entryRangeDistance(s, current, stationIdx, dir)
+    ? signedDistanceFromStation(s, current, stationIdx, dir)
     : null
   return s.trains.some((train) => {
     if (train.id === exceptTrainId) return false
     if (!trainOccupiesEntryRange(s, train, stationIdx, dir)) return false
     // 已进入站台范围的列车只受前方列车保护；后方列车触发的红灯位于其身后。
-    const distance = entryRangeDistance(s, train, stationIdx, dir)
+    const distance = signedDistanceFromStation(s, train, stationIdx, dir)
     return (
       currentDistance === null ||
       distance >= currentDistance - EPSILON
@@ -509,7 +501,7 @@ export function entrySignalAspectForTrain(
   const train = s.trains.find((candidate) => candidate.id === trainId)
   if (train) {
     // 信号已经位于车头后方时，不论它随后转红或退出超驰，都不再控制本列车。
-    const distance = entryRangeDistance(s, train, stationIdx, dir)
+    const distance = signedDistanceFromStation(s, train, stationIdx, dir)
     if (distance >= -entrySignalCrossDistance(s, stationIdx, dir) - EPSILON) return 'green'
   }
   if (signal.controlMode === 'open') return 'green'
@@ -601,8 +593,7 @@ export function movementSignalLimit(
             train.dir,
           )
           const remaining = distance - offset
-          // 停车点仍在前方时，停在灯的近端。已经越过该点的列车不再被这架信号
-          // 钉在原地：前车离站后车尾会重新占用接近闭塞，后车此时应继续驶到入站信号。
+          // 停车点仍在前方时，停在灯的近端。已越过停车点的列车继续服从前方信号和车距限制。
           if (remaining > -0.5) {
             stopDistance = Math.max(0, remaining)
             speedLimit = stopLimit(stopDistance, dt, decel)

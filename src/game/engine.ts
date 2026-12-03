@@ -226,7 +226,7 @@ export function initGame(cfg: GameConfig): GameState {
   }
   s.seq = totalFleet + 1
 
-  // 5:20 按开班运行图把双向列车均匀停在各站；更晚开局则回放车库运行图。
+  // 各班次都从同一张 5:20 运行图布车，再快进到该班次的开始时刻。
   seedOpeningService(s)
   s.demandOpenAt = computeDemandOpenAt(s)
   syncFleet(s)

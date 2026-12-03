@@ -81,11 +81,13 @@ export function headwayMin(scenario: string, t: number): number {
     case 'peak':
     case 'weekday':
     case 'evening':
-      // 早班从 05:20 起直接按 3 分钟间隔组织；09:00 立即恢复 7 分钟。
-      if (h >= 5 + 20 / 60 && h < 9) return 3
+      // 平峰 7 分钟。早晚高峰用同一条时刻表：7:00–9:00 为 3 分钟，18:30–21:00 为 3.8 分钟。
       return piecewise(h, [
         [5, 7],
-        [9, 7],
+        [6.5, 7],
+        [7, 3],
+        [9, 3],
+        [9.5, 7],
         [18, 7],
         [18.5, 3.8],
         [21, 3.8],
@@ -111,24 +113,13 @@ export function strategyHeadwayMin(strategy: HeadwayStrategy, baseMin: number): 
   }
 }
 
-// 当前生效的目标发车间隔（游戏分钟）。
+// 当前生效的目标发车间隔（游戏分钟）。各班次、各时刻都走时刻表，玩家策略只覆盖间隔数值。
 export function effectiveHeadwayMin(s: {
   cfg: { scenarioId: string } | null
   clock: number
   headwayStrategy: HeadwayStrategy
-  depots?: { dispatchStrategy?: HeadwayStrategy; scheduledHeadwayMin?: number }[]
 }): number {
-  const timetable = headwayMin(s.cfg!.scenarioId, s.clock)
-  // 排定的维持间隔只盖过清晨的短间隔，09:00 后回到时刻表，晚高峰不再被开班计划压住。
-  if (s.headwayStrategy === 'default' && s.depots?.length && s.clock < 9 * 3600) {
-    const planned = s.depots
-      .filter((depot) => (depot.dispatchStrategy ?? 'default') === 'default' && depot.scheduledHeadwayMin != null)
-      .map((depot) => depot.scheduledHeadwayMin!)
-    if (planned.length === s.depots.length && planned.every((value) => timetable < value)) {
-      return Math.min(...planned)
-    }
-  }
-  return strategyHeadwayMin(s.headwayStrategy, timetable)
+  return strategyHeadwayMin(s.headwayStrategy, headwayMin(s.cfg!.scenarioId, s.clock))
 }
 
 export function effectiveDepotHeadwayMin(
@@ -136,15 +127,14 @@ export function effectiveDepotHeadwayMin(
     cfg: { scenarioId: string } | null
     clock: number
     headwayStrategy: HeadwayStrategy
-    depots: { dispatchStrategy?: HeadwayStrategy; scheduledHeadwayMin?: number }[]
+    depots: { dispatchStrategy?: HeadwayStrategy }[]
   },
   depotId: number,
 ): number {
-  const strategy = s.depots[depotId].dispatchStrategy ?? s.headwayStrategy
-  const timetable = headwayMin(s.cfg!.scenarioId, s.clock)
-  const planned = s.depots[depotId].scheduledHeadwayMin
-  if (strategy === 'default' && planned != null && timetable < planned && s.clock < 9 * 3600) return planned
-  return strategyHeadwayMin(strategy, timetable)
+  return strategyHeadwayMin(
+    s.depots[depotId].dispatchStrategy ?? s.headwayStrategy,
+    headwayMin(s.cfg!.scenarioId, s.clock),
+  )
 }
 
 export function offPeakDemandScale(transferCount: number, isOffPeak: boolean): number {

@@ -69,6 +69,7 @@ interface Duty {
 
 interface DepotSim {
   lastDispatch: number
+  nextDispatch: number
   lastOrigin: number
   lastService: number
   peakActive: boolean
@@ -90,8 +91,8 @@ interface SimEvent {
   dutyId: number
 }
 
-// 5:20 开班时按维持间隔把双向列车均匀停在各站，统一 5:25 发车。
-// 更晚的开局仍按车库间隔和折返存放线回放运行图，把仍在线上的车放到当前时刻。
+// 各班次共用 5:20 运行图：按当时时刻表间隔把双向列车均匀停在各站，统一 5:25 发车。
+// 更晚的开局把这张图快进到值乘开始时刻。之后车库始终按时刻表间隔续发。
 export function seedOpeningService(s: GameState) {
   const now = s.clock
   const scenario = s.cfg!.scenarioId
@@ -101,6 +102,7 @@ export function seedOpeningService(s: GameState) {
   s.depots.forEach((depot) => { depot.ready = [] })
   const sims: DepotSim[] = [0, 1].map(() => ({
     lastDispatch: SHIFT_START,
+    nextDispatch: SHIFT_START,
     lastOrigin: -Infinity,
     lastService: -Infinity,
     peakActive: false,
@@ -157,6 +159,7 @@ export function seedOpeningService(s: GameState) {
   const scheduleDepot = (depotId: DepotId, at: number) => {
     const sim = sims[depotId]
     sim.token++
+    sim.nextDispatch = at
     if (at <= now + 1e-4) {
       pushEvent({ at, kind: 1, token: sim.token, depotId, dutyId: -1 })
     }
@@ -286,6 +289,7 @@ export function seedOpeningService(s: GameState) {
       arm(duty, { type: 'dwell', t0: at, t1: slot, idx, physical })
       return
     }
+    if (holdForPlatform(duty, idx, at)) return
     const physical = stationDwellSeconds(s, idx)
     arm(duty, { type: 'dwell', t0: at, t1: at + physical, idx, physical })
   }
@@ -360,9 +364,17 @@ export function seedOpeningService(s: GameState) {
   const onDuty = (duty: Duty, at: number) => {
     const state = duty.state
     if (state.type === 'approach') {
+      const until = arrivalRelease(duty, duty.plan.originIdx, at)
+      if (until !== null) {
+        const resume = Math.max(until, at + 1e-3)
+        if (resume > at + 1e-6) {
+          arm(duty, { type: 'approach', t0: state.t0, t1: resume, originDepartAt: state.originDepartAt })
+          return
+        }
+      }
       const physical = stationDwellSeconds(s, duty.plan.originIdx)
-      const leaveAt = Math.max(state.originDepartAt, state.t1 + physical)
-      arm(duty, { type: 'dwell', t0: state.t1, t1: leaveAt, idx: duty.plan.originIdx, physical })
+      const leaveAt = Math.max(state.originDepartAt, at + physical)
+      arm(duty, { type: 'dwell', t0: at, t1: leaveAt, idx: duty.plan.originIdx, physical })
       return
     }
     if (state.type === 'dwell') {
@@ -432,13 +444,11 @@ export function seedOpeningService(s: GameState) {
     }
   }
 
-  // 05:20–09:00 的 3 分钟是空线铺车用的短间隔。开班已经把车均匀放进区间，
-  // 车库按 09:00 后的维持间隔排定，运行中不再根据区间车辆数改间隔。
+  // 5:20 的布车和之后每次出库用的都是时刻表间隔。高峰把间隔收到 4 分钟以内时，
+  // bookShortTurn 会交替编排区间车；平峰只发全程。
   const openingDepart = 5 * 3600 + 25 * 60
-  const plannedHeadway = headwayMin(scenario, 9 * 3600)
-  if (now <= SHIFT_START + 1e-4 && openingDepart > now + 1e-4) {
-    const headwaySec = plannedHeadway * 60
-    for (const depot of s.depots) depot.scheduledHeadwayMin = plannedHeadway
+  const headwaySec = headwayMin(scenario, SHIFT_START) * 60
+  {
     const remainderToStart = (from: number, dir: Dir) => {
       const start = depotStation(dir)
       let back = 0
@@ -475,11 +485,11 @@ export function seedOpeningService(s: GameState) {
     for (const dir of [0, 1] as Dir[]) {
       const depotId: DepotId = dir
       for (const originIdx of originsFor(dir)) {
-        const vehicleIdx = pools[depotId].findIndex((vehicle) => (vehicle.readyAt ?? -Infinity) <= now)
+        const vehicleIdx = pools[depotId].findIndex((vehicle) => (vehicle.readyAt ?? -Infinity) <= SHIFT_START)
         if (vehicleIdx < 0) break
         const [vehicle] = pools[depotId].splice(vehicleIdx, 1)
         const destinationIdx = dir === 0 ? n - 1 : 0
-        const physical = Math.max(stationDwellSeconds(s, originIdx), openingDepart - now)
+        const physical = Math.max(stationDwellSeconds(s, originIdx), openingDepart - SHIFT_START)
         const duty: Duty = {
           id: dutySerial++,
           num: vehicle.num,
@@ -497,7 +507,7 @@ export function seedOpeningService(s: GameState) {
             trip: 1,
             originDwell: physical,
           },
-          state: { type: 'dwell', t0: now, t1: openingDepart, idx: originIdx, physical },
+          state: { type: 'dwell', t0: SHIFT_START, t1: openingDepart, idx: originIdx, physical },
           token: 0,
           stowed: false,
           pendingLap: false,
@@ -506,11 +516,8 @@ export function seedOpeningService(s: GameState) {
         arm(duty, duty.state)
       }
       sims[depotId].lastDispatch = openingDepart
-      scheduleDepot(depotId, openingDepart + headwaySec)
+      scheduleDepot(depotId, nextLeave(openingDepart))
     }
-  } else {
-    scheduleDepot(0, SHIFT_START)
-    scheduleDepot(1, SHIFT_START)
   }
   for (let guard = 0; guard < 200000 && heap.length; guard++) {
     const event = popEvent()!
@@ -546,9 +553,6 @@ export function seedOpeningService(s: GameState) {
   for (const duty of active) placeDuty(s, duty, now, gameToReal)
   for (const depot of s.depots) {
     const sim = sims[depot.id]
-    const timetable = headwayMin(scenario, now)
-    const planned = depot.scheduledHeadwayMin
-    const headway = planned != null && timetable < planned ? planned : timetable
     depot.ready = pools[depot.id].map((vehicle) => ({
       num: vehicle.num,
       readyAt: vehicle.readyAt === undefined ? undefined : gameToReal(vehicle.readyAt),
@@ -556,7 +560,7 @@ export function seedOpeningService(s: GameState) {
     depot.lastDispatchAt = gameToReal(sim.lastDispatch)
     depot.peakShortTurnActive = sim.peakActive
     depot.nextDepartureShortTurn = sim.nextShort
-    depot.nextDispatchAt = gameToReal(sim.lastDispatch + headway * 60)
+    depot.nextDispatchAt = gameToReal(sim.nextDispatch)
     s.nextDep[depot.id] = depot.nextDispatchAt
     if (sim.lastService > -Infinity) depot.lastServiceDepartureAt = gameToReal(sim.lastService)
   }
@@ -590,14 +594,18 @@ function placeDuty(
   const cruise = s.line!.cruise
   if (state.type === 'approach') {
     const distance = depotApproachDistance(s, duty.originDepot)
-    const progress = integrateRunProgress(cruise, distance, now - state.t0)
+    const travel = plannedRunSeconds(s, distance)
+    const waiting = now + 1e-3 < state.t1 && now - state.t0 >= travel - 1e-3
+    const progress = integrateRunProgress(cruise, distance, Math.min(now, state.t0 + travel) - state.t0)
     const start = duty.originDepot === 0
       ? -DEPOT_APPROACH
       : s.line!.loop
         ? s.geo!.km[s.depots[duty.originDepot].stationIdx] + DEPOT_APPROACH
         : s.geo!.total + DEPOT_APPROACH
-    train.pos = duty.dir === 0 ? start + progress.covered : start - progress.covered
-    train.speed = progress.speed
+    const arrived = duty.dir === 0 ? start + progress.covered : start - progress.covered
+    // 站台仍有车时，出库车停在站台外一个车长，避免和正在清客回库的车叠在同一点。
+    train.pos = waiting ? arrived + (duty.dir === 0 ? -TRAIN_LEN : TRAIN_LEN) : arrived
+    train.speed = waiting ? 0 : progress.speed
     train.state = 'run'
     train.depotMovement = 'outbound'
     train.stopIdx = duty.plan.originIdx
