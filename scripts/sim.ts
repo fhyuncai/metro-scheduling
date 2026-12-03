@@ -284,7 +284,8 @@ function realSectionBlockCountsAreApplied(): boolean {
     const s = initGame({ lineId: line.id, scenarioId: 'weekday' })
     return (
       counts.length === (line.loop ? line.stations.length : line.stations.length - 1) &&
-      counts.every((count) => Number.isInteger(count) && count >= 1 && count <= 4) &&
+      counts.every((count) => Number.isInteger(count) && count >= 1 && (line.id === 'airport' || count <= 4)) &&
+      (line.id !== 'airport' || counts.reduce((sum, count) => sum + count, 0) * 800 >= 56000) &&
       s.geo!.sectionBlocks.join(',') === counts.join(',') &&
       s.geo!.blockCount === counts.reduce((sum, count) => sum + count, 0)
     )
@@ -296,7 +297,7 @@ function fleetCountsAreExplicitlyExpanded(): boolean {
     '1': [46, 4], '2': [60, 4], '3': [50, 4], '4': [46, 4], '5': [28, 4],
     '6': [42, 4], '7': [52, 4], '8': [48, 4], '9': [64, 4], '10': [52, 4],
     '11': [54, 4], '12': [52, 4], '13': [50, 4], '14': [48, 4], '15': [48, 4],
-    '16': [30, 4], '17': [30, 4], '18': [54, 4], pujiang: [10, 2],
+    '16': [30, 4], '17': [30, 4], '18': [54, 4], pujiang: [10, 2], airport: [28, 4],
   }
   return LINES.every((line) => {
     const s = initGame({ lineId: line.id, scenarioId: 'weekday' })
@@ -313,7 +314,7 @@ function fleetCountsAreExplicitlyExpanded(): boolean {
 
 function turnbackCapabilitiesAreMarked(): boolean {
   return (
-    LINES.filter((line) => line.id !== 'pujiang').every((line) =>
+    LINES.filter((line) => line.id !== 'pujiang' && line.id !== 'airport').every((line) =>
       line.stations.some((station) => isTurnbackStation(line.id, station.name)),
     ) &&
     isTurnbackStation('2', '淞虹路') &&
@@ -1252,6 +1253,7 @@ function lineCruiseSpeedsMatchSpec(): boolean {
     '16': 120,
     '17': 100,
     'pujiang': 60,
+    'airport': 160,
   }
   for (const line of LINES) {
     const expected = expectedKmh[line.id] ?? 80
@@ -2052,10 +2054,10 @@ check(originStationsHaveEntrySignals(), '两端首站应具备车库发车使用
 check(offpeakDispatchUsesActualDepartures(), '平峰发车计划固定，自动和手动发车均以实际发出时刻重算7分钟间隔')
 check(depotStrategiesCanDiffer(), '两端车库可分别设置默认、平峰、高峰或不间断发车策略')
 check(offPeakDemandReductionPrioritizesHubs(), '平峰客流增长略微降低，且大站降幅更大')
-check(realSectionBlockCountsAreApplied(), '按实际相对站距为各站间配置1至4个闭塞')
+check(realSectionBlockCountsAreApplied(), '按实际相对站距配置闭塞，市区线1至4个，市域机场线按里程延伸')
 check(fleetCountsAreExplicitlyExpanded(), '各线路运用车按全程3分钟配齐，备用车只留几列')
 check(TRAIN_MOVE_SCALE === 3, '列车物理移动倍率调整为3')
-check(turnbackCapabilitiesAreMarked(), '1至18号线公开运营实例中的小交路与分段运营折返点已标记')
+check(turnbackCapabilitiesAreMarked(), '除浦江线和市域机场线外，公开运营实例中的小交路与分段运营折返点已标记')
 check(loopRunsBothDirections(), '4号线内外圈应从两座车库按相反方向运行')
 check(visualSectionDistanceRepeatsBlocks(), '每个闭塞应使用固定显示长度，多闭塞站间只增加闭塞份数')
 check(intervalSignalsFollowProtectedBlocks(), '每个内部闭塞边界应有独立双向区间信号并支持人工控制')

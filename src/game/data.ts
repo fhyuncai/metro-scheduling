@@ -79,7 +79,7 @@ export const LINES: LineDef[] = [
       P('蟠祥路·国家会计学院'),
       P('国家会展中心|~17'),
       P('虹桥火车站|10,17'),
-      P('虹桥2号航站楼|10'),
+      P('虹桥2号航站楼|10,~机场'),
       P('淞虹路'),
       P('北新泾'),
       P('威宁路'),
@@ -106,7 +106,7 @@ export const LINES: LineDef[] = [
       P('凌空路'),
       P('远东大道'),
       P('海天三路'),
-      P('浦东1号2号航站楼'),
+      P('浦东1号2号航站楼|~机场'),
     ],
   },
   {
@@ -372,7 +372,7 @@ export const LINES: LineDef[] = [
       P('合川路'),
       P('星中路'),
       P('七宝'),
-      P('中春路'),
+      P('中春路|机场'),
       P('九亭'),
       P('泗泾'),
       P('佘山'),
@@ -426,7 +426,7 @@ export const LINES: LineDef[] = [
       P('龙溪路'),
       P('上海动物园'),
       P('虹桥1号航站楼'),
-      P('虹桥2号航站楼|2'),
+      P('虹桥2号航站楼|2,~机场'),
       P('虹桥火车站|2,17'),
     ],
   },
@@ -629,7 +629,7 @@ export const LINES: LineDef[] = [
       P('华东理工大学'),
       P('罗秀路'),
       P('朱梅路'),
-      P('景洪路'),
+      P('景洪路|机场'),
       P('虹梅南路'),
       P('景西路'),
       P('曙建路'),
@@ -750,9 +750,32 @@ export const LINES: LineDef[] = [
       P('汇臻路'),
     ],
   },
+  {
+    id: 'airport',
+    name: '市域机场线',
+    short: '机场',
+    color: '#3D6B8A',
+    cruise: kmh(160),
+    cap: 1000,
+    fleet: { service: 28, reserve: 4 },
+    note: '4节市域C型，定员约1000人，可重联为8节',
+    stations: [
+      P('虹桥2号航站楼|~2,~10'),
+      P('中春路|9'),
+      P('景洪路|15'),
+      P('三林南'),
+      P('康桥东'),
+      P('上海国际旅游度假区'),
+      P('浦东1号2号航站楼|~2'),
+    ],
+  },
 ]
 
-export const LINE_MAP = new Map(LINES.map((l) => [l.id, l]))
+export const LINE_MAP = new Map<string, LineDef>(
+  LINES.flatMap((line) =>
+    line.short === line.id ? [[line.id, line] as const] : [[line.id, line] as const, [line.short, line] as const],
+  ),
+)
 
 export const TRANSFER_LABEL: Record<string, string> = {
   '1': '1',
@@ -774,4 +797,5 @@ export const TRANSFER_LABEL: Record<string, string> = {
   '17': '17',
   '18': '18',
   '浦江': '浦',
+  '机场': '机',
 }
