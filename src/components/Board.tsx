@@ -23,6 +23,7 @@ import {
 } from '../game/constants'
 import { EVENT_DEFS } from '../game/events'
 import { fmtClock, fmtCountdown, toClock } from '../game/engine'
+import { atCurrentStation } from '../game/train'
 import { signalFailureAt, signalFailureStatus, signalRepairComplete } from '../game/signalFailure'
 import IncidentPanel from './IncidentPanel'
 import { effectiveDepotHeadwayMin } from '../game/scenarios'
@@ -43,7 +44,7 @@ import {
   turnbackTrainVisibleOnTrack,
   turnbackWaitingReason,
 } from '../game/turnbacks'
-import { plannedArrivalAt, scheduledShortTurns, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
+import { depotServiceHeadwayMin, plannedArrivalAt, scheduledShortTurns, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
 import { depotWaitingReason, trainWaitingReason } from '../game/operations'
 
 // 站点高度正好容纳一列车；这些值也用于信号闭锁的站台范围判定。
@@ -334,7 +335,7 @@ export default function Board({
     const vh = window.innerHeight
     const TW = 292
     // 列车详情含操作区，按完整卡片高度避让，避免底部按钮落入裁切区域。
-    const TH = tip.kind === 'train' ? 430 : tip.kind === 'depot' ? 420 : 340
+    const TH = tip.kind === 'train' ? 470 : tip.kind === 'depot' ? 420 : 340
     tipX = Math.max(6, Math.min(tip.ax + tip.aw / 2 - TW / 2, vw - TW - 6))
     const below = tip.ay + tip.ah + 2
     if (below + TH > vh - 8) {
@@ -349,11 +350,12 @@ export default function Board({
       bridgeHeight = tip.ah + 20
     }
   }
+  const tipBaseMaxH = tip?.kind === 'train' ? 470 : 430
   const tipMaxH = tip
     ? tipTop !== null
-      ? Math.min(430, window.innerHeight - tipTop - 8)
-      : Math.min(430, tip.ay - 10)
-    : 430
+      ? Math.min(tipBaseMaxH, window.innerHeight - tipTop - 8)
+      : Math.min(tipBaseMaxH, tip.ay - 10)
+    : tipBaseMaxH
   const tipPosStyle =
     tipTop !== null
       ? { left: tipX, top: tipTop, maxHeight: tipMaxH }
@@ -361,8 +363,9 @@ export default function Board({
 
   const load = (t: TrainState) => Math.min(100, (t.pax / t.cap) * 100)
   const loadColor = (p: number) => (p > 92 ? '#ff5d6c' : p > 70 ? '#ffd24d' : '#4cd97b')
-  const stateLabel = (t: TrainState) =>
-    t.state === 'turnback'
+  const stateLabel = (t: TrainState) => {
+    if (t.emergencyStop) return t.speed > 0 ? '紧急制动中' : '紧急停车'
+    return t.state === 'turnback'
       ? t.turnbackPhase === 'terminal' ? '终点站台换端'
         : t.turnbackPhase === 'stored' ? '存放线换端'
         : t.turnbackPhase === 'awaiting_out' ? '等待出线进路'
@@ -385,9 +388,11 @@ export default function Board({
       : t.state === 'dwell'
         ? `停站 ${Math.max(0, Math.ceil(t.dwellT))}s`
         : '扣停中'
+  }
 
   // 车况：有故障或待处置事件时显示具体原因。
   const trainCondition = (t: TrainState) => {
+    if (t.emergencyStop) return t.speed > 0 ? '紧急制动中' : '紧急停车（待解除）'
     if (t.turnbackPhase === 'terminal') return '终点换端中'
     if (t.turnbackAt !== null) return t.turnbackPhase
       ? '中间折返中'
@@ -435,6 +440,7 @@ export default function Board({
   }
 
   const trainBorderClass = (t: TrainState) => {
+    if (t.emergencyStop) return 'emergency-stop'
     // 故障停车优先级最高；故障运行中的列车仍保留默认边框。
     if (t.fault && (t.state !== 'run' || t.speed <= 0)) return 'fault-stop'
     // 普通事件“乘客身体不适”会把列车在本站额外扣停。
@@ -445,7 +451,7 @@ export default function Board({
   }
 
   const trainDotClass = (t: TrainState) => {
-    if (t.toDepot) return 'depot'
+    if (t.emergencyStop || t.toDepot) return 'depot'
     if (t.fault) return 'warn'
     return 'ok'
   }
@@ -868,7 +874,7 @@ export default function Board({
               <b>
                 {train.toDepot
                   ? `回${s.line!.stations[s.depots[train.returnDepot ?? (train.dir === 0 ? 1 : 0)].stationIdx].name}车库`
-                  : train.state === 'held'
+                  : train.state === 'held' && atCurrentStation(s, train)
                   ? `扣停于${s.line!.stations[train.stopIdx].name}`
                   : s.line!.stations[train.nextStopIdx].name}
                 {train.skip || expressWillSkip(train) ? '（跳停）' : ''}
@@ -900,6 +906,25 @@ export default function Board({
             <b>{trainWaitingReason(s, train)}</b>
           </div>
           <div className="tip-actions">
+            {train.emergencyStop ? (
+              <button
+                className={`btn ${train.speed > 0 ? 'danger' : 'warn'} btn-emergency`}
+                disabled={train.speed > 0}
+                onClick={() => dispatch({ type: 'releaseEmergencyStop', trainId: train.id })}
+              >
+                {train.speed > 0
+                  ? `🛑 紧急制动中（${Math.round(train.speed * 3.6)} km/h）`
+                  : '🔓 解除紧急停车'}
+              </button>
+            ) : (
+              <button
+                className="btn danger btn-emergency"
+                disabled={train.state === 'turnback'}
+                onClick={() => dispatch({ type: 'emergencyStop', trainId: train.id })}
+              >
+                🛑 紧急停车
+              </button>
+            )}
             {train.hold !== 'none' ? (
               <button
                 className="btn on"
@@ -919,7 +944,7 @@ export default function Board({
             <button
               className="btn"
               title="立即关门发车"
-              disabled={train.state !== 'dwell' || train.toDepot || train.hold !== 'none' || !!train.turnbackPhase}
+              disabled={train.state !== 'dwell' || train.toDepot || train.hold !== 'none' || train.emergencyStop || !!train.turnbackPhase}
               onClick={() => dispatch({ type: 'departNow', trainId: train.id })}
             >
               关门发车
@@ -1005,7 +1030,7 @@ export default function Board({
             )}
             <button
               className="btn"
-              disabled={train.toDepot || (train.state === 'turnback' && train.turnbackPhase !== 'terminal')}
+              disabled={train.toDepot || train.emergencyStop || (train.state === 'turnback' && train.turnbackPhase !== 'terminal')}
               onClick={() =>
                 askConfirm(
                     `收车 ${train.num}号列车`,
@@ -1209,7 +1234,7 @@ export default function Board({
           </div>
           <div className="depot-strategy">
             <p className="depot-plan-status">{depotWaitingReason(s, depot.id)}</p>
-            <span>自动发车策略 · {effectiveDepotHeadwayMin(s, depot.id).toFixed(1)}分钟</span>
+            <span>自动发车策略 · {depotServiceHeadwayMin(s, depot.id).toFixed(1)}分钟</span>
             <div>
               {([
                 ['default', '默认'],

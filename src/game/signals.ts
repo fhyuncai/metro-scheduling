@@ -301,6 +301,7 @@ function evaluateDepartureSignal(s: GameState, signal: DepartureSignalState) {
     !train ||
     train.state === 'out' ||
     train.hold !== 'none' ||
+    train.emergencyStop ||
     !requestStillRelevant(signal, train) ||
     passed
   ) {
@@ -535,10 +536,24 @@ export function movementSignalLimit(
   dt: number,
   decel: number,
   ignoreBlocks = false,
-): { speedLimit: number | null; stopDistance: number | null } {
+): {
+  speedLimit: number | null
+  stopDistance: number | null
+  signalSpeedLimit: number | null
+  signalStopDistance: number | null
+  separationSpeedLimit: number | null
+  separationStopDistance: number | null
+  aheadTrainNum: number | null
+  aheadTrainSpeed: number | null
+} {
   const total = s.geo!.total
   let speedLimit: number | null = null
   let stopDistance: number | null = null
+  let signalSpeedLimit: number | null = null
+  let signalStopDistance: number | null = null
+  let separationSpeedLimit: number | null = null
+  let separationStopDistance: number | null = null
+  let aheadTrain: TrainState | null = null
 
   // 同方向列车按实际车长排队；即使两车因站台停车处于同一闭塞，也不能重叠。
   let nearestTrainDistance = Infinity
@@ -554,8 +569,14 @@ export function movementSignalLimit(
     ) continue
     let distance = train.dir === 0 ? other.pos - train.pos : train.pos - other.pos
     if (s.line!.loop) distance = ((distance % total) + total) % total
-    if (Math.abs(distance) <= EPSILON && i < trainIndex) nearestTrainDistance = 0
-    if (distance > EPSILON && distance < nearestTrainDistance) nearestTrainDistance = distance
+    if (Math.abs(distance) <= EPSILON && i < trainIndex) {
+      nearestTrainDistance = 0
+      aheadTrain = other
+    }
+    if (distance > EPSILON && distance < nearestTrainDistance) {
+      nearestTrainDistance = distance
+      aheadTrain = other
+    }
   }
 
   if (!ignoreBlocks) {
@@ -595,8 +616,10 @@ export function movementSignalLimit(
           const remaining = distance - offset
           // 停车点仍在前方时，停在灯的近端。已越过停车点的列车继续服从前方信号和车距限制。
           if (remaining > -0.5) {
-            stopDistance = Math.max(0, remaining)
-            speedLimit = stopLimit(stopDistance, dt, decel)
+            signalStopDistance = Math.max(0, remaining)
+            signalSpeedLimit = stopLimit(signalStopDistance, dt, decel)
+            stopDistance = signalStopDistance
+            speedLimit = signalSpeedLimit
           }
         }
       }
@@ -604,16 +627,23 @@ export function movementSignalLimit(
   }
 
   if (nearestTrainDistance < Infinity) {
-    const separationStop = Math.max(0, nearestTrainDistance - TRAIN_LEN - 2)
-    if (stopDistance === null || separationStop < stopDistance) {
-      stopDistance = separationStop
-      speedLimit = stopLimit(separationStop, dt, decel)
+    separationStopDistance = Math.max(0, nearestTrainDistance - TRAIN_LEN - 2)
+    separationSpeedLimit = stopLimit(separationStopDistance, dt, decel)
+    if (stopDistance === null || separationStopDistance < stopDistance) {
+      stopDistance = separationStopDistance
+      speedLimit = separationSpeedLimit
     }
   }
 
   return {
     speedLimit,
     stopDistance,
+    signalSpeedLimit,
+    signalStopDistance,
+    separationSpeedLimit,
+    separationStopDistance,
+    aheadTrainNum: aheadTrain?.num ?? null,
+    aheadTrainSpeed: aheadTrain?.speed ?? null,
   }
 }
 

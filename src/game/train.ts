@@ -1,4 +1,4 @@
-import { BLOCK_LEN, DEPOT_APPROACH, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
+import { BLOCK_LEN, DECEL, DEPOT_APPROACH, EMERGENCY_DECEL, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
 import { assignServicePlan } from './servicePlan'
 import {
   departureSignalStopAdvance,
@@ -20,9 +20,11 @@ export interface TrainOperations {
   arrive: (train: TrainState) => void
   leaveStation: (train: TrainState) => void
   passStation: (train: TrainState) => void
+  advanceEmergencyPass: (train: TrainState) => void
   enterDepot: (train: TrainState) => void
   shouldPassStation: (train: TrainState) => boolean
   zoneLimitAt: (pos: number) => number | null
+  triggerEmergencyStop: (train: TrainState, aheadTrainNum?: number) => void
   addLog: (text: string, kind: LogEntry['kind']) => void
 }
 
@@ -60,7 +62,7 @@ function departureDirection(s: GameState, train: TrainState, stationIdx: number)
   return train.dir
 }
 
-function atCurrentStation(s: GameState, train: TrainState): boolean {
+export function atCurrentStation(s: GameState, train: TrainState): boolean {
   let distance = Math.abs(train.pos - stationStopPosition(s, train.stopIdx, train.dir))
   if (s.line!.loop) distance = Math.min(distance, s.geo!.total - distance)
   if (distance <= 0.6) return true
@@ -137,10 +139,10 @@ export function stepTrain(
     case 'turnback':
       return
     case 'held':
-      if (s.time >= train.heldUntil) resumeHeldTrain(s, train, operations)
+      if (!train.emergencyStop && s.time >= train.heldUntil) resumeHeldTrain(s, train, operations)
       return
     case 'dwell':
-      if (train.hold !== 'none') {
+      if (train.hold !== 'none' || train.emergencyStop) {
         train.state = 'held'
         return
       }
@@ -223,7 +225,16 @@ export function stepTrain(
       const stopsInCurrentBlock = stoppingBlock === currentBlock
       const blockSignal =
         depotMovement
-          ? { speedLimit: null, stopDistance: null }
+          ? {
+              speedLimit: null,
+              stopDistance: null,
+              signalSpeedLimit: null,
+              signalStopDistance: null,
+              separationSpeedLimit: null,
+              separationStopDistance: null,
+              aheadTrainNum: null,
+              aheadTrainSpeed: null,
+            }
           : movementSignalLimit(
               s,
               train,
@@ -231,8 +242,8 @@ export function stepTrain(
               BRAKE_DECEL,
               (train.overrideEnabled && train.overrideSignals) || stopsInCurrentBlock,
             )
-      if (blockSignal.speedLimit !== null) vmax = Math.min(vmax, blockSignal.speedLimit)
-      else if (train.statusNote === '前方闭塞红灯停车') {
+      if (blockSignal.signalSpeedLimit !== null) vmax = Math.min(vmax, blockSignal.signalSpeedLimit)
+      else if (train.statusNote === '前方闭塞红灯停车' && !train.emergencyStop) {
         train.statusNote = train.overrideEnabled
           ? `超驰控制 ${Math.round(train.overrideSpeed * 3.6)}km/h`
           : train.toDepot
@@ -248,7 +259,7 @@ export function stepTrain(
       if (!train.overrideEnabled && train.fault) {
         if (!train.toDepot && train.fault.until !== undefined && s.time >= train.fault.until) {
           train.fault = null
-          train.statusNote = '故障恢复，正常运行'
+          if (!train.emergencyStop) train.statusNote = '故障恢复，正常运行'
         } else {
           vmax = Math.min(vmax, train.fault.vmax)
         }
@@ -257,11 +268,50 @@ export function stepTrain(
         const zoneLimit = operations.zoneLimitAt(train.pos)
         if (zoneLimit !== null) vmax = Math.min(vmax, zoneLimit)
       }
+      const nonAheadVmax = Math.max(0, vmax)
+
+      if (blockSignal.speedLimit !== null) vmax = Math.min(vmax, blockSignal.speedLimit)
+      if (!train.emergencyStop && blockSignal.separationSpeedLimit !== null && blockSignal.separationStopDistance !== null) {
+        const minRedStop = Math.min(
+          departureStopDistance ?? Infinity,
+          entryStopDistance ?? Infinity,
+          blockSignal.signalStopDistance ?? Infinity,
+        )
+        const aheadStop = blockSignal.separationStopDistance
+        const aheadLimit = blockSignal.separationSpeedLimit
+        const closingStep = train.speed * dt * TRAIN_MOVE_SCALE
+        const closingOnAhead =
+          train.speed > (blockSignal.aheadTrainSpeed ?? 0) + 0.1 ||
+          aheadStop <= closingStep + 0.5
+        if (
+          minRedStop > aheadStop &&
+          aheadLimit < nonAheadVmax &&
+          train.speed > 0.2 &&
+          closingOnAhead &&
+          (train.speed >= aheadLimit - 1e-3 || closingStep >= aheadStop)
+        ) {
+          operations.triggerEmergencyStop(train, blockSignal.aheadTrainNum ?? undefined)
+        }
+      }
+      if (train.emergencyStop) vmax = 0
       vmax = Math.max(0, vmax)
 
-      train.speed = speedTowardLimit(train.speed, vmax, dt)
+      train.speed = speedTowardLimit(
+        train.speed,
+        vmax,
+        dt,
+        train.emergencyStop ? EMERGENCY_DECEL : DECEL,
+      )
 
-      if (train.hold === 'now' && train.speed <= 0.2) {
+      if (train.emergencyStop && train.speed <= 1e-6) {
+        train.speed = 0
+        train.state = 'held'
+        train.statusNote = train.statusNote.includes('目视风险')
+          ? train.statusNote.replace('紧急制动中', '已停稳，待解除')
+          : '紧急停车，待解除'
+        return
+      }
+      if (!train.emergencyStop && train.hold === 'now' && train.speed <= 0.2) {
         train.speed = 0
         train.state = 'held'
         train.statusNote = '应急扣停'
@@ -269,31 +319,39 @@ export function stepTrain(
       }
 
       const step = train.speed * dt * TRAIN_MOVE_SCALE
-      if (departureStopDistance !== null && step >= departureStopDistance) {
-        const safeStep = Math.max(0, departureStopDistance)
+      const advancePosition = (delta: number) => {
         if (s.line!.loop) {
-          train.pos += (train.dir === 0 ? 1 : -1) * safeStep
-          if (train.pos >= s.geo!.total) train.pos -= s.geo!.total
-          if (train.pos < 0) train.pos += s.geo!.total
+          if (depotMovement) {
+            train.pos += (target >= train.pos ? 1 : -1) * delta
+          } else {
+            train.pos += (train.dir === 0 ? 1 : -1) * delta
+            if (train.pos >= s.geo!.total) train.pos -= s.geo!.total
+            if (train.pos < 0) train.pos += s.geo!.total
+          }
         } else {
-          train.pos += (train.dir === 0 ? 1 : -1) * safeStep
+          train.pos += (train.dir === 0 ? 1 : -1) * delta
         }
+      }
+      const finishStopHold = (fallbackNote: string) => {
         train.speed = 0
-        train.statusNote = '过站信号红灯，停车等待'
+        if (train.emergencyStop) {
+          train.state = 'held'
+          train.statusNote = train.statusNote.includes('目视风险')
+            ? train.statusNote.replace('紧急制动中', '已停稳，待解除')
+            : '紧急停车，待解除'
+        } else {
+          train.statusNote = fallbackNote
+        }
+      }
+      if (departureStopDistance !== null && step >= departureStopDistance) {
+        advancePosition(Math.max(0, departureStopDistance))
+        finishStopHold('过站信号红灯，停车等待')
         return
       }
       // 制动曲线负责平滑减速，硬边界保证高倍率位移下车头也绝不会跨过红灯。
       if (entryStopDistance !== null && step >= entryStopDistance) {
-        const safeStep = Math.max(0, entryStopDistance)
-        if (s.line!.loop) {
-          train.pos += (train.dir === 0 ? 1 : -1) * safeStep
-          if (train.pos >= s.geo!.total) train.pos -= s.geo!.total
-          if (train.pos < 0) train.pos += s.geo!.total
-        } else {
-          train.pos += (train.dir === 0 ? 1 : -1) * safeStep
-        }
-        train.speed = 0
-        train.statusNote = '入站信号红灯，停车等待'
+        advancePosition(Math.max(0, entryStopDistance))
+        finishStopHold('入站信号红灯，停车等待')
         return
       }
       // The braking curve is the normal control path. The hard boundary clamp is
@@ -303,16 +361,31 @@ export function stepTrain(
         blockSignal.stopDistance < distance - 0.01 &&
         step >= blockSignal.stopDistance
       ) {
-        const safeStep = blockSignal.stopDistance
-        if (s.line!.loop) {
-          train.pos += (train.dir === 0 ? 1 : -1) * safeStep
-          if (train.pos >= s.geo!.total) train.pos -= s.geo!.total
-          if (train.pos < 0) train.pos += s.geo!.total
-        } else {
-          train.pos += (train.dir === 0 ? 1 : -1) * safeStep
+        advancePosition(blockSignal.stopDistance)
+        finishStopHold('前方闭塞红灯停车')
+        return
+      }
+      if (train.emergencyStop) {
+        if (depotMovement === 'inbound' && reachedStoppingPoint(distance, step, train.speed)) {
+          train.pos = target
+          operations.enterDepot(train)
+          return
         }
-        train.speed = 0
-        train.statusNote = '前方闭塞红灯停车'
+        const atTerminus = !depotMovement && !s.line!.loop &&
+          (train.nextStopIdx === 0 || train.nextStopIdx === s.line!.stations.length - 1)
+        if (depotMovement === 'outbound' && step >= distance) {
+          train.pos = target
+          operations.arrive(train)
+          finishStopHold('紧急停车，待解除')
+          return
+        }
+        if (atTerminus && step >= distance) {
+          train.pos = target
+          finishStopHold('紧急停车，待解除')
+          return
+        }
+        advancePosition(step)
+        if (!depotMovement && step >= distance) operations.advanceEmergencyPass(train)
         return
       }
       if (reachedStoppingPoint(distance, step, train.speed)) {
@@ -347,17 +420,7 @@ export function stepTrain(
         }
         return
       }
-      if (s.line!.loop) {
-        if (depotMovement) {
-          train.pos += (target >= train.pos ? 1 : -1) * step
-        } else {
-          train.pos += (train.dir === 0 ? 1 : -1) * step
-          if (train.pos >= s.geo!.total) train.pos -= s.geo!.total
-          if (train.pos < 0) train.pos += s.geo!.total
-        }
-      } else {
-        train.pos += (train.dir === 0 ? 1 : -1) * step
-      }
+      advancePosition(step)
       return
     }
     case 'out':
@@ -371,7 +434,7 @@ export function departNow(
   train: TrainState,
   operations: TrainOperations,
 ): boolean {
-  if (train.state !== 'dwell' || train.toDepot || train.hold !== 'none' || train.turnbackPhase) return false
+  if (train.state !== 'dwell' || train.toDepot || train.hold !== 'none' || train.emergencyStop || train.turnbackPhase) return false
   const plan = train.servicePlan
   if (plan && !plan.started && s.clock < plan.departureAt) {
     const trip = plan.trip
@@ -391,6 +454,14 @@ export function dispatchReleaseAtStation(
 ) {
   train.hold = 'none'
   train.heldUntil = 0
+  if (train.emergencyStop) {
+    if (train.speed <= 1e-6) {
+      train.speed = 0
+      train.state = 'held'
+      if (!train.statusNote.includes('目视风险')) train.statusNote = '紧急停车，待解除'
+    }
+    return false
+  }
   // 现场防护解除时只解除扣车，折返列车仍由存放线与进路状态机接续。
   if (train.state === 'turnback') {
     train.statusNote = '折返防护解除，按原进路继续接续'

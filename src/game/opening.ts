@@ -17,16 +17,18 @@ import {
   SIDING_RELEASE_AFTER_ARRIVAL,
   advanceShortTurnFlag,
   assignServicePlan,
+  computeNextDepotDispatchClock,
   depotApproachDistance,
-  depotServiceHeadwayMin,
+  depotServiceHeadwayMinAt,
   desiredServiceFleet,
-  midpointShortTurn,
-  scheduledShortTurns,
   integrateRunProgress,
   plannedRunSeconds,
   predictStationArrival,
+  scheduledShortTurns,
   sectionRunDistance,
+  shortTurnDirAndTarget,
   stationDwellSeconds,
+  turnbackTimingOffset,
 } from './servicePlan'
 import type { DepotId, Dir, GameState, TrainServicePlan, TrainState } from './types'
 
@@ -80,6 +82,7 @@ interface DepotSim {
   nextShort: boolean
   token: number
   waitingVehicle: boolean
+  shortReturnSlots?: number[]
 }
 
 interface PoolVehicle {
@@ -175,39 +178,14 @@ export function seedOpeningService(s: GameState) {
       pushEvent({ at: state.t1, kind: 0, token: duty.token, depotId: 0, dutyId: duty.id })
     }
   }
-  const gapMin = (depotId: DepotId, at: number) => {
-    const saved = s.clock
-    s.clock = at
-    try {
-      return depotServiceHeadwayMin(s, depotId)
-    } finally {
-      s.clock = saved
-    }
-  }
-  const nextLeave = (last: number, depotId: DepotId) => {
-    const gapSeconds = (at: number) => gapMin(depotId, at) * 60
-    const initial = gapSeconds(last)
-    const straight = last + initial
-    // 间隔不变时直接顺延。过 6 分钟门槛时区间车插入会停，再按到点时刻重找。
-    if (Math.abs(gapSeconds(straight) - initial) < 1e-4) return straight
-    let lo = last
-    let hi = last + 40 * 60
-    for (let i = 0; i < 56; i++) {
-      const mid = (lo + hi) / 2
-      if (mid >= last + gapSeconds(mid)) hi = mid
-      else lo = mid
-    }
-    const guess = Math.max(hi, last + gapSeconds(hi))
-    if (guess + 1e-3 >= last + gapSeconds(guess)) return guess
-    let cursor = last
-    const limit = last + 40 * 60
-    while (cursor < limit) {
-      const need = last + gapSeconds(cursor)
-      if (cursor + 1e-6 >= need) return cursor
-      cursor = need > cursor ? Math.min(need, cursor + 30) : cursor + 0.6
-    }
-    return limit
-  }
+  const shortPair = shortTurnDirAndTarget(s)
+  const gapMin = (depotId: DepotId, at: number) => depotServiceHeadwayMinAt(s, depotId, at)
+  const nextLeave = (last: number, depotId: DepotId) => computeNextDepotDispatchClock(
+    s,
+    depotId,
+    last,
+    shortPair ? sims[shortPair.dir].shortReturnSlots : undefined,
+  )
   const fleetLimit = (at: number) => {
     const saved = s.clock
     s.clock = at
@@ -220,7 +198,8 @@ export function seedOpeningService(s: GameState) {
   const bookShortTurn = (depotId: DepotId, at: number, earliest: number) => {
     const sim = sims[depotId]
     const headway = headwayMin(scenario, at)
-    const originDepart = Math.max(earliest, sim.lastOrigin + gapMin(depotId, at) * 60)
+    const minGap = shortPair && depotId === shortPair.other ? gapMin(depotId, at) * 60 * 0.8 : gapMin(depotId, at) * 60
+    const originDepart = Math.max(earliest, sim.lastOrigin + minGap)
     const target = defaultPeakTurnbackStation(s.line!, depotId)
     const arrival = target === null
       ? null
@@ -241,6 +220,9 @@ export function seedOpeningService(s: GameState) {
     sim.lastOrigin = originDepart
     if (decision.target !== null && arrival !== null) {
       sidingFree.set(decision.target, arrival + SIDING_RELEASE_AFTER_ARRIVAL)
+      const retAt = originDepart + turnbackTimingOffset(s, depotId, decision.target).shortOriginToTb
+      sim.shortReturnSlots = (sim.shortReturnSlots ?? []).filter((slot) => slot >= at - 3600)
+      sim.shortReturnSlots.push(retAt)
     }
     return { originDepart, target: decision.target }
   }
@@ -546,7 +528,7 @@ export function seedOpeningService(s: GameState) {
     }
     for (const depotId of [0, 1] as DepotId[]) {
       const headway = headwayMin(scenario, openingDepart)
-      if (!midpointShortTurn(s, depotId, headway, openingDepart)) continue
+      if (!scheduledShortTurns(s, depotId, headway, openingDepart)) continue
       sims[depotId].peakActive = true
       sims[depotId].nextShort = true
     }
@@ -595,6 +577,7 @@ export function seedOpeningService(s: GameState) {
     depot.nextDispatchAt = gameToReal(sim.nextDispatch)
     s.nextDep[depot.id] = depot.nextDispatchAt
     if (sim.lastService > -Infinity) depot.lastServiceDepartureAt = gameToReal(sim.lastService)
+    if (sim.shortReturnSlots?.length) depot.shortReturnSlots = sim.shortReturnSlots
   }
 }
 
@@ -806,6 +789,7 @@ function blankTrain(s: GameState, duty: {
     statusNote: '正常运行',
     hold: 'none',
     heldUntil: 0,
+    emergencyStop: false,
     departAt: s.clock,
     lastArrival: 0,
     delayMin: 0,

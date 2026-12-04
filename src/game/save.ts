@@ -131,6 +131,7 @@ export function loadGame(): GameState | null {
       train.destinationIdx ??= train.turnbackAt ?? (train.dir === 0 ? line.stations.length - 1 : 0)
       train.scheduledShortTurn ??= false
       train.servicePlan ??= null
+      train.emergencyStop = Boolean(train.emergencyStop)
       const atTerminal = !line.loop && (train.stopIdx === 0 || train.stopIdx === line.stations.length - 1)
       if (atTerminal && (train.turnbackPhase === 'terminal' || (train.state === 'turnback' && train.turnbackAt === null))) {
         retireAtTerminal(s, train)

@@ -72,6 +72,7 @@ export interface TrainState {
   statusNote: string
   hold: 'none' | 'next' | 'now'
   heldUntil: number
+  emergencyStop: boolean
   departAt: number
   lastArrival: number
   boardingCredit: number
@@ -322,6 +323,7 @@ export interface DepotState {
   nextDispatchAt: number
   peakShortTurnActive: boolean
   nextDepartureShortTurn: boolean
+  shortReturnSlots?: number[]
 }
 
 export interface GameConfig {
@@ -390,6 +392,8 @@ export type Action =
   | { type: 'closeModal' }
   | { type: 'hold'; trainId: string }
   | { type: 'release'; trainId: string }
+  | { type: 'emergencyStop'; trainId: string }
+  | { type: 'releaseEmergencyStop'; trainId: string }
   | { type: 'departNow'; trainId: string }
   | { type: 'skip'; trainId: string }
   | { type: 'cancelSkip'; trainId: string }

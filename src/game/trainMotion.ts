@@ -10,10 +10,10 @@ export function stationBrakeSpeed(distance: number, dt: number): number {
   return Math.max(0, -lag + Math.sqrt(lag * lag + 2 * BRAKE_DECEL * distance))
 }
 
-export function speedTowardLimit(speed: number, limit: number, dt: number): number {
+export function speedTowardLimit(speed: number, limit: number, dt: number, decel = DECEL): number {
   const next = speed < limit
     ? Math.min(limit, speed + ACCEL * dt)
-    : Math.max(limit, speed - DECEL * dt)
+    : Math.max(limit, speed - decel * dt)
   return Math.max(0, next)
 }
 
