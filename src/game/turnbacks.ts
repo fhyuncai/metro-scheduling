@@ -12,9 +12,13 @@ import type {
 const ROUTE_SECONDS = TURNBACK_ROUTE_SECONDS
 const CHANGE_END_SECONDS = TURNBACK_CHANGE_SECONDS
 const CLEAR_PASSENGERS_SECONDS = TURNBACK_CLEAR_SECONDS
-// 3 分钟左右的行车间隔会被进站信号排队拖晚。折返车出线前，下一列同向列车至少还要 6 分钟才到，
-// 这样出线、停站和出清都落在间隔里，后车不用在进站信号前停车。
+// 回程方向的车库间隔已经短于 6 分钟（高峰）时，不再把车送进存放线，避免插进 3 分钟的正线。
 const RETURN_GAP_SECONDS = 6 * 60
+// 前后各留 90 秒。出线、停站和出清大约 1 分钟，后车在这之前不会被进站红灯拦住；
+// 前车也已离开近站，折返车不会贴着它被信号拖晚。3.5 分钟的回程间隔里，两边同时留出
+// 3 分钟的空当不会出现，折返车就会停在存放线里，后面的小交路只好改开全程，上行反而更密。
+const EXIT_BEHIND_SECONDS = 90
+const EXIT_AHEAD_SECONDS = 90
 // 进存放线只锁闭约 20 秒。对向列车还有 90 秒以上才到时，锁闭会在它进入制动距离前解除。
 const ENTER_SIDING_CLEAR_SECONDS = 90
 // 存放线一时腾不出时，只在站台稍等。再占用下去会把同向列车挡在进站信号外。
@@ -109,18 +113,32 @@ function signedFromStation(s: GameState, train: TrainState, stationIdx: number, 
   return distance
 }
 
-// 下一列同向列车到达本站还要多少游戏秒。已经越过站台的车不计入。
-function nearestApproachSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string): number {
+function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, ahead: boolean): number {
   const cruise = Math.max(1, s.line!.cruise)
   let nearest = Infinity
   for (const train of s.trains) {
     if (train.id === selfId || train.state === 'out' || train.dir !== dir || train.depotMovement !== null) continue
     if (train.state === 'turnback' && ['entering', 'stored', 'awaiting_out', 'exiting'].includes(train.turnbackPhase ?? '')) continue
     const signed = signedFromStation(s, train, stationIdx, dir)
-    if (signed > PASSED_PLATFORM_M) continue
-    nearest = Math.min(nearest, Math.max(0, -signed) / cruise)
+    if (ahead) {
+      if (signed <= PASSED_PLATFORM_M) continue
+      nearest = Math.min(nearest, signed / cruise)
+    } else {
+      if (signed > PASSED_PLATFORM_M) continue
+      nearest = Math.min(nearest, Math.max(0, -signed) / cruise)
+    }
   }
   return nearest
+}
+
+// 下一列同向列车到达本站还要多少游戏秒。已经越过站台的车不计入。
+function nearestApproachSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string): number {
+  return sameDirectionGapSeconds(s, stationIdx, dir, selfId, false)
+}
+
+// 同向前车离开本站已经多久。刚越过站台、距离还很近的车由进站检查挡住。
+function nearestAheadSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string): number {
+  return sameDirectionGapSeconds(s, stationIdx, dir, selfId, true)
 }
 
 function returnDirectionSaturated(s: GameState, arrivalDir: Dir): boolean {
@@ -183,7 +201,8 @@ export function canOperateTurnbackRoute(s: GameState, stationIdx: number): boole
     return facility.sidingBlock.occupiedBy === train.id &&
       switchAreaClear(s, stationIdx, train.id) &&
       receivingPlatformClear(s, stationIdx, train.dir, train.id) &&
-      nearestApproachSeconds(s, stationIdx, train.dir, train.id) >= RETURN_GAP_SECONDS
+      nearestApproachSeconds(s, stationIdx, train.dir, train.id) >= EXIT_BEHIND_SECONDS &&
+      nearestAheadSeconds(s, stationIdx, train.dir, train.id) >= EXIT_AHEAD_SECONDS
   }
   return false
 }
@@ -394,8 +413,11 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
     if (s.clock < (train.servicePlan?.departureAt ?? s.clock) - 50) return '等待运行图出线时刻'
     if (!switchAreaClear(s, facility.stationIdx, train.id)) return '等待道岔区列车出清'
     if (!receivingPlatformClear(s, facility.stationIdx, train.dir, train.id)) return '等待对向站台腾空'
-    if (nearestApproachSeconds(s, facility.stationIdx, train.dir, train.id) < RETURN_GAP_SECONDS) {
+    if (nearestApproachSeconds(s, facility.stationIdx, train.dir, train.id) < EXIT_BEHIND_SECONDS) {
       return '等待正线留出间隔'
+    }
+    if (nearestAheadSeconds(s, facility.stationIdx, train.dir, train.id) < EXIT_AHEAD_SECONDS) {
+      return '等待前车拉开间隔'
     }
   }
   return facility.controlMode === 'manual' ? '条件满足，等待人工办理进路' : '条件满足，将自动办理进路'

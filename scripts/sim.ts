@@ -40,7 +40,7 @@ import {
 import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts } from '../src/game/infrastructure'
-import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack } from '../src/game/turnbacks'
+import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack, turnbackWaitingReason } from '../src/game/turnbacks'
 import { assignServicePlan, depotServiceHeadwayMin, fullRoundTripSeconds, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
 
@@ -695,6 +695,92 @@ function scheduledShortTurnReturnsToTerminal(): boolean {
   if (!completeTurnback(outboundTarget)) return false
   return train.dir === 1 && !train.scheduledShortTurn && train.turnbackAt === null &&
     train.destinationIdx === 0
+}
+
+function returnLeavesWhenNextTrainIsInsideSixMinutes(): boolean {
+  const s = initGame({ lineId: '18', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  const stationIdx = defaultPeakTurnbackStation(s.line!, 0)
+  if (stationIdx === null) return false
+  const facility = turnbackFacility(s, stationIdx)!
+  facility.controlMode = 'manual'
+  const train = s.trains.find((candidate) => candidate.dir === 0)
+  if (!train) return false
+  s.trains = [train]
+  train.depotMovement = null
+  train.state = 'turnback'
+  train.turnbackPhase = 'awaiting_out'
+  train.turnbackAt = stationIdx
+  train.dir = 1
+  train.hold = 'none'
+  train.stopIdx = stationIdx
+  train.nextStopIdx = stationIdx
+  train.pos = s.geo!.km[stationIdx]
+  train.speed = 0
+  train.turnbackReadyAt = s.time
+  train.servicePlan = null
+  facility.sidingBlock.occupiedBy = train.id
+  facility.sidingBlock.reservedBy = null
+  facility.route = null
+  const terminal = s.line!.stations.length - 1
+  const follower = structuredClone(train)
+  Object.assign(follower, {
+    id: `${train.id}-up`, num: train.num + 1, state: 'dwell', dir: 1,
+    turnbackPhase: null, turnbackAt: null, hold: 'none', depotMovement: null,
+    stopIdx: terminal, nextStopIdx: terminal - 1,
+    pos: stationStopPosition(s, terminal, 1), speed: 0,
+    dwellT: 10, dwellTotal: 19.8, servicePlan: null,
+  })
+  s.trains.push(follower)
+  // 航头停着的上行车巡航不到 6 分钟，折返车仍应办出线。
+  if (!canOperateTurnbackRoute(s, stationIdx)) return false
+  const cruise = Math.max(1, s.line!.cruise)
+  follower.state = 'run'
+  follower.stopIdx = stationIdx + 1
+  follower.nextStopIdx = stationIdx
+  follower.pos = s.geo!.km[stationIdx] + cruise * 60
+  if (canOperateTurnbackRoute(s, stationIdx)) return false
+  if (turnbackWaitingReason(s, facility, train) !== '等待正线留出间隔') return false
+  follower.pos = stationStopPosition(s, terminal, 1)
+  const leader = structuredClone(follower)
+  Object.assign(leader, {
+    id: `${train.id}-ahead`, num: train.num + 2, state: 'run', dir: 1,
+    stopIdx: stationIdx - 1, nextStopIdx: stationIdx - 2,
+    pos: s.geo!.km[stationIdx] - cruise * 60,
+  })
+  s.trains.push(leader)
+  if (canOperateTurnbackRoute(s, stationIdx)) return false
+  if (turnbackWaitingReason(s, facility, train) !== '等待前车拉开间隔') return false
+  leader.pos = s.geo!.km[stationIdx] - cruise * 100
+  return canOperateTurnbackRoute(s, stationIdx)
+}
+
+function immediateDepartureClosesDoorsAndRebasesPlan(): boolean {
+  const s = initGame({ lineId: '18', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  const train = s.trains.find((candidate) =>
+    candidate.state === 'dwell' && !candidate.toDepot && candidate.hold === 'none' &&
+    !candidate.turnbackPhase && candidate.servicePlan,
+  )
+  if (!train || !train.servicePlan) return false
+  s.trains = [train]
+  train.hold = 'now'
+  train.dwellT = 19.8
+  train.dwellTotal = 19.8
+  applyAction(s, { type: 'departNow', trainId: train.id })
+  if (train.hold !== 'now' || train.dwellT !== 19.8) return false
+  train.hold = 'none'
+  const trip = train.servicePlan.trip
+  const kind = train.servicePlan.kind
+  train.servicePlan.started = false
+  train.servicePlan.departureAt = s.clock + 600
+  train.dwellT = 19.8
+  applyAction(s, { type: 'departNow', trainId: train.id })
+  if (train.dwellT !== 0 || !train.servicePlan) return false
+  if (train.servicePlan.trip !== trip || train.servicePlan.kind !== kind) return false
+  if (train.servicePlan.departureAt > s.clock) return false
+  if (train.state === 'run') return train.servicePlan.started
+  return train.state === 'dwell' && train.statusNote !== '车门已关，等待运行图发车时刻'
 }
 
 function turnaroundDurationVariesInGameMinutes(): boolean {
@@ -2067,6 +2153,8 @@ check(turnbackSidingAndInterlockingWork(), '小交路应经过独立存放线，
 check(peakDispatchAlternatesShortTurns(), '默认7分钟在全程之间加开区间车；早高峰车够时只发全程，车不够才交替，另一方向始终全程')
 check(singleSidingUsesOneApproachDirection(), '小交路只从一个方向进入一个折返站，存放线不两端共用')
 check(scheduledShortTurnReturnsToTerminal(), '计划小交路应整备1分钟，完成既定折返后返回对应方向终点')
+check(returnLeavesWhenNextTrainIsInsideSixMinutes(), '折返出线在前后车都拉开约90秒时进入上行，航头方向不到6分钟也能出线')
+check(immediateDepartureClosesDoorsAndRebasesPlan(), '停站列车可立即关门发车，未开始的运行图改从当前时刻重排')
 check(turnaroundDurationVariesInGameMinutes(), '整备时间按运营分钟在短整备和长整备范围内浮动')
 check(scheduledDispatchLeavesOnTimeWhenOriginClear(), '首站空闲时列车应在计划时刻同一仿真步发车')
 check(arrivalSpeedIsLow(), '停车前速度应平滑收敛而非瞬间归零')

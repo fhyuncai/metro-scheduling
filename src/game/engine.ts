@@ -55,7 +55,7 @@ import {
   setSignalControlMode,
   syncSignalSystem,
 } from './signals'
-import { dispatchReleaseAtStation, stepTrain } from './train'
+import { departNow, dispatchReleaseAtStation, stepTrain } from './train'
 import { stationStopPosition } from './geometry'
 import { sectionBlockCounts } from './infrastructure'
 import { signalFailureAt, signalRepairComplete } from './signalFailure'
@@ -1238,6 +1238,17 @@ export function applyAction(s: GameState, a: Action): GameState {
         t.hold = 'none'
         t.statusNote = t.fault ? '故障限速运行' : '正常运行'
       }
+      return s
+    }
+    case 'departNow': {
+      const t = s.trains.find((x) => x.id === a.trainId)
+      if (!t || t.state !== 'dwell' || t.toDepot || t.hold !== 'none' || t.turnbackPhase) return s
+      const waiting = departNow(s, t, trainOperations(s))
+      addLog(
+        s,
+        waiting ? `${t.num}号列车已关门，等待发车信号` : `${t.num}号列车立即关门发车`,
+        waiting ? 'info' : 'ok',
+      )
       return s
     }
     case 'skip': {

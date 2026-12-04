@@ -390,6 +390,7 @@ export type Action =
   | { type: 'closeModal' }
   | { type: 'hold'; trainId: string }
   | { type: 'release'; trainId: string }
+  | { type: 'departNow'; trainId: string }
   | { type: 'skip'; trainId: string }
   | { type: 'cancelSkip'; trainId: string }
   | { type: 'setExpressStops'; trainId: string; stationIdxs: number[] | null }

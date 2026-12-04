@@ -379,7 +379,9 @@ export default function Board({
           ? '超驰运行'
         : t.toDepot
           ? '回库运行'
-          : '区间运行'
+          : t.scheduledShortTurn || t.servicePlan?.kind === 'short' || t.servicePlan?.kind === 'return'
+            ? '区间运行'
+            : '全程运行'
       : t.state === 'dwell'
         ? `停站 ${Math.max(0, Math.ceil(t.dwellT))}s`
         : '扣停中'
@@ -914,6 +916,14 @@ export default function Board({
                 ⏸ 扣车
               </button>
             )}
+            <button
+              className="btn"
+              title="立即关门发车"
+              disabled={train.state !== 'dwell' || train.toDepot || train.hold !== 'none' || !!train.turnbackPhase}
+              onClick={() => dispatch({ type: 'departNow', trainId: train.id })}
+            >
+              关门发车
+            </button>
             {train.manualVmax !== null ? (
               <button
                 className="btn on"

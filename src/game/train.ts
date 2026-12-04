@@ -1,4 +1,5 @@
 import { BLOCK_LEN, DEPOT_APPROACH, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
+import { assignServicePlan } from './servicePlan'
 import {
   departureSignalStopAdvance,
   stationStopPosition,
@@ -362,6 +363,25 @@ export function stepTrain(
     case 'out':
       return
   }
+}
+
+// 停站列车立即关门并请求发车。未开始的运行图若还没到点，改从当前时刻重排，避免后站整趟被记成早点。
+export function departNow(
+  s: GameState,
+  train: TrainState,
+  operations: TrainOperations,
+): boolean {
+  if (train.state !== 'dwell' || train.toDepot || train.hold !== 'none' || train.turnbackPhase) return false
+  const plan = train.servicePlan
+  if (plan && !plan.started && s.clock < plan.departureAt) {
+    const trip = plan.trip
+    const kind = plan.kind
+    assignServicePlan(s, train, train.stopIdx, s.clock, kind, 0)
+    if (train.servicePlan) train.servicePlan.trip = trip
+  }
+  train.dwellT = 0
+  train.statusNote = '调度要求立即关门发车'
+  return requestStationDeparture(s, train, operations, 'departure')
 }
 
 export function dispatchReleaseAtStation(
