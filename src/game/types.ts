@@ -312,6 +312,7 @@ export interface DepotVehicle {
   num: number
   repairLabel?: string
   readyAt?: number
+  plannedCycle?: boolean
 }
 
 export interface DepotState {
@@ -328,6 +329,8 @@ export interface DepotState {
   shortReturnSlots?: number[]
   plannedFullRemaining?: number
   plannedShortRemaining?: number
+  plannedShortNewRemaining?: number
+  shortTurnWindowStart?: number | null
 }
 
 export interface GameConfig {

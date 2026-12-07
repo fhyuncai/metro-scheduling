@@ -1,5 +1,5 @@
 import { LINE_MAP } from './data'
-import { SCENARIOS } from './scenarios'
+import { peakWindowAt, SCENARIOS } from './scenarios'
 import { EVENT_DEFS } from './events'
 import { initializeIncident } from './incidents'
 import { TIME_SCALE } from './constants'
@@ -133,7 +133,7 @@ export function loadGame(): GameState | null {
       train.servicePlan ??= null
       train.emergencyStop = Boolean(train.emergencyStop)
       const atTerminal = !line.loop && (train.stopIdx === 0 || train.stopIdx === line.stations.length - 1)
-      if (atTerminal && !train.plannedCycle && train.shortTurnCycleTarget == null && (train.turnbackPhase === 'terminal' || (train.state === 'turnback' && train.turnbackAt === null))) {
+      if (atTerminal && (train.turnbackPhase === 'terminal' || (train.state === 'turnback' && train.turnbackAt === null))) {
         retireAtTerminal(s, train)
       }
       if (!train.servicePlan && !train.toDepot) {
@@ -159,6 +159,7 @@ export function loadGame(): GameState | null {
       depot.dispatchStrategy ??= s.headwayStrategy ?? 'default'
       depot.peakShortTurnActive ??= false
       depot.nextDepartureShortTurn ??= false
+      depot.shortTurnWindowStart ??= peakWindowAt(s.cfg!.scenarioId, s.clock)?.start ?? null
     })
     if (s.depots.some((depot) => depot.plannedFullRemaining === undefined || depot.plannedShortRemaining === undefined)) {
       // 旧存档只在迁移时按已投入的车底核减计划，之后不再根据在线车辆数补车。
@@ -173,6 +174,7 @@ export function loadGame(): GameState | null {
         depot.plannedShortRemaining = Math.max(0, plan.short[depot.id] - short)
       }
     }
+    for (const depot of s.depots) depot.plannedShortNewRemaining ??= depot.plannedShortRemaining ?? 0
     if (!Array.isArray(s.dirCruise) || s.dirCruise.length !== 2) s.dirCruise = [null, null]
     s.events = s.events.filter((event) => EVENT_DEFS.some((def) => def.id === event.defId))
     s.slowZones = s.slowZones.filter((zone) => !zone.reason.startsWith('台风'))

@@ -1,7 +1,7 @@
 import { BASE_DWELL, TIME_SCALE, TRAIN_LEN, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
 import { stationStopPosition } from './geometry'
 import { turnbackStationIndexes } from './infrastructure'
-import { assignServicePlan, directionCruise, planTurnbackDeparture } from './servicePlan'
+import { assignServicePlan, directionCruise, nextShortTurnTarget, planTurnbackDeparture, shortTurnCycleActive, shortTurnDirAndTarget } from './servicePlan'
 import type {
   Dir,
   GameState,
@@ -297,6 +297,21 @@ function finishTurnbackOnPlatform(s: GameState, train: TrainState) {
 
 export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | 'ok') => void, onPlatformArrival?: (train: TrainState) => void) {
   for (const train of s.trains) {
+    const pair = shortTurnDirAndTarget(s)
+    const finishing = train.turnbackPhase === 'stored' || train.turnbackPhase === 'awaiting_out' || train.turnbackPhase === 'exiting'
+    const waitingAfterTurn = train.turnbackPhase === null && train.state === 'dwell' && train.servicePlan?.started === false
+    if (pair && train.shortTurnCycleTarget != null && train.scheduledShortTurn && (finishing || waitingAfterTurn) &&
+      !shortTurnCycleActive(s, pair.dir, s.clock)) {
+      train.shortTurnCycleTarget = null
+      train.scheduledShortTurn = false
+      train.destinationIdx = terminalDestination(s, train.dir)
+      if (waitingAfterTurn) train.turnbackAt = null
+      const trip = train.servicePlan?.trip ?? 1
+      const departureAt = Math.max(s.clock, train.servicePlan?.departureAt ?? s.clock)
+      assignServicePlan(s, train, train.stopIdx, departureAt, 'return', BASE_DWELL)
+      keepReturnPlan(train, trip)
+      train.statusNote = `高峰结束，本次折返后开往${s.line!.stations[train.destinationIdx].name}`
+    }
     if (train.turnbackPhase === 'terminal') {
       if (turnbackDoorsOpen(s, train)) continue
       train.statusNote = '终点清客完成，站台换端中'
@@ -352,11 +367,12 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
       facility.route = null
       facility.sidingBlock.reservedBy = null
       facility.sidingBlock.occupiedBy = train.id
-      train.shortTurnCycleTarget = train.scheduledShortTurn ? facility.stationIdx : null
+      const nextTarget = nextShortTurnTarget(s, train, facility.stationIdx)
+      train.shortTurnCycleTarget = nextTarget === null ? null : train.shortTurnCycleTarget ?? facility.stationIdx
       train.dir = train.dir === 0 ? 1 : 0
       clearTrainSpecialControls(train)
-      train.destinationIdx = terminalDestination(s, train.dir)
-      train.scheduledShortTurn = false
+      train.destinationIdx = nextTarget ?? terminalDestination(s, train.dir)
+      train.scheduledShortTurn = nextTarget !== null
       train.turnbackPhase = 'stored'
       train.turnbackReadyAt = s.time + CHANGE_END_SECONDS / TIME_SCALE
       planTurnbackDeparture(s, train, false)
@@ -373,11 +389,11 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
     }
     facility.route = null
     facility.sidingBlock.occupiedBy = null
-    train.turnbackAt = null
+    train.turnbackAt = train.scheduledShortTurn ? train.destinationIdx : null
     const trip = train.servicePlan?.trip ?? 1
     assignServicePlan(
       s, train, facility.stationIdx, s.clock + BASE_DWELL,
-      s.line!.loop ? 'loop' : 'return', BASE_DWELL,
+      s.line!.loop ? 'loop' : train.scheduledShortTurn ? 'short' : 'return', BASE_DWELL,
     )
     keepReturnPlan(train, trip)
     finishTurnbackOnPlatform(s, train)

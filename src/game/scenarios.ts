@@ -44,7 +44,23 @@ export function scenarioStartTime(scenarioId: string): number {
   return Math.max(SHIFT_START, Math.round((scenario?.startHour ?? SHIFT_START / 3600) * 3600))
 }
 
-function piecewise(t: number, points: [number, number][]): number {
+type TimetablePoint = readonly [hour: number, minutes: number, peak?: 'start' | 'end']
+
+// 高峰起止与发车时刻表共用节点，区间车不另存固定时间。
+const WEEKDAY_TIMETABLE: readonly TimetablePoint[] = [
+  [5, 7],
+  [6.5, 7, 'start'],
+  [7, 3],
+  [9, 3, 'end'],
+  [9.5, 7],
+  [18, 7, 'start'],
+  [18.5, 3.8],
+  [21, 3.8, 'end'],
+  [21.5, 6],
+  [22.5, 7],
+]
+
+function piecewise(t: number, points: readonly TimetablePoint[]): number {
   if (t <= points[0][0]) return points[0][1]
   for (let i = 1; i < points.length; i++) {
     const [t1, v1] = points[i - 1]
@@ -55,6 +71,20 @@ function piecewise(t: number, points: [number, number][]): number {
     }
   }
   return points[points.length - 1][1]
+}
+
+export function peakWindowAt(scenario: string, clock: number): { start: number; end: number } | null {
+  if (!['weekday', 'peak', 'evening'].includes(scenario)) return null
+  let start: number | null = null
+  for (const [hour, , marker] of WEEKDAY_TIMETABLE) {
+    if (marker === 'start') start = hour * 3600
+    if (marker === 'end' && start !== null) {
+      const end = hour * 3600
+      if (clock >= start && clock < end) return { start, end }
+      start = null
+    }
+  }
+  return null
 }
 
 export function headwayMin(scenario: string, t: number): number {
@@ -81,19 +111,7 @@ export function headwayMin(scenario: string, t: number): number {
     case 'peak':
     case 'weekday':
     case 'evening':
-      // 平峰 7 分钟。早晚高峰用同一条时刻表：7:00–9:00 为 3 分钟，18:30–21:00 为 3.8 分钟。
-      return piecewise(h, [
-        [5, 7],
-        [6.5, 7],
-        [7, 3],
-        [9, 3],
-        [9.5, 7],
-        [18, 7],
-        [18.5, 3.8],
-        [21, 3.8],
-        [21.5, 6],
-        [22.5, 7],
-      ])
+      return piecewise(h, WEEKDAY_TIMETABLE)
     default:
       return 6
   }

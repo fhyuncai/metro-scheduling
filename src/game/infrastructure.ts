@@ -65,12 +65,17 @@ export function turnbackStationIndexes(line: LineDef): number[] {
   )
 }
 
-// 小交路是单向循环，存放线不两端共用。多个折返站时只取靠近下行终点的一座，
-// 并且只从距该站较远的一端发车。默认运行图在全程间隔正中加开区间车。
-// 另一方向不另排小交路，避免折返接续再作为全程车插进本方向。
+// 两个及以上中间折返站时，在最外侧两站之间持续运行。
+export function shortTurnBounds(line: LineDef): [number, number] | null {
+  const stations = turnbackStationIndexes(line)
+  return !line.loop && stations.length >= 2 ? [stations[0], stations[stations.length - 1]] : null
+}
+
+// 只有一个折返站时，区间车从距离较远的车库开至该站，再返回车库。
 export function defaultPeakTurnbackStation(line: LineDef, dir: 0 | 1): number | null {
   const stationIdx = turnbackStationIndexes(line).at(-1)
   if (stationIdx === undefined) return null
+  if (shortTurnBounds(line)) return dir === 0 ? stationIdx : null
   const distanceFromStart = stationIdx
   const distanceFromEnd = line.stations.length - 1 - stationIdx
   const serviceDir: 0 | 1 = distanceFromEnd <= distanceFromStart ? 0 : 1
