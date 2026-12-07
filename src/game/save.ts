@@ -160,6 +160,7 @@ export function loadGame(): GameState | null {
       depot.peakShortTurnActive ??= false
       depot.nextDepartureShortTurn ??= false
     })
+    if (!Array.isArray(s.dirCruise) || s.dirCruise.length !== 2) s.dirCruise = [null, null]
     s.events = s.events.filter((event) => EVENT_DEFS.some((def) => def.id === event.defId))
     s.slowZones = s.slowZones.filter((zone) => !zone.reason.startsWith('台风'))
     // 将旧存档的选择题信号事件迁移为现场信号故障。

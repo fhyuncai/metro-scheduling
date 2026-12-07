@@ -1,5 +1,5 @@
 import { BLOCK_LEN, DECEL, DEPOT_APPROACH, EMERGENCY_DECEL, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
-import { assignServicePlan } from './servicePlan'
+import { assignServicePlan, directionCruise } from './servicePlan'
 import {
   departureSignalStopAdvance,
   stationStopPosition,
@@ -186,7 +186,7 @@ export function stepTrain(
       }
 
       // The train only combines limits supplied by its plan, signals, dispatch and actual condition.
-      let vmax = train.overrideEnabled ? train.overrideSpeed : s.line!.cruise
+      let vmax = train.overrideEnabled ? train.overrideSpeed : directionCruise(s, train.dir)
       let entryStopDistance: number | null = null
 
       if (!pass) {

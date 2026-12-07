@@ -5,6 +5,14 @@ import { effectiveDepotHeadwayMin, headwayMin, strategyHeadwayMin } from './scen
 import { reachedStoppingPoint, speedTowardLimit, stationBrakeSpeed } from './trainMotion'
 import type { DepotId, Dir, GameState, TrainServicePlan, TrainState } from './types'
 
+// 方向运行速度。未单独设置时用线路设计速度。
+export function directionCruise(s: GameState, dir: Dir): number {
+  const chosen = s.dirCruise?.[dir]
+  return chosen && chosen > 0 ? chosen : s.line!.cruise
+}
+
+export const DIR_CRUISE_KMH = [40, 60, 80, 100, 120, 160]
+
 // 所有计划时刻使用运营时钟秒；倍率只在估算现有物理模型时换算一次。
 const runningTimeCache = new Map<string, number>()
 

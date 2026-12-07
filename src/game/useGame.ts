@@ -15,6 +15,7 @@ const initialState = (): GameState => ({
   paused: false,
   speed: 1,
   headwayStrategy: 'default',
+  dirCruise: [null, null],
   trains: [],
   stations: [],
   demandOpenAt: [],

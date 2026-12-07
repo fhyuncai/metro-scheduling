@@ -1,7 +1,7 @@
 import { BASE_DWELL, TIME_SCALE, TRAIN_LEN, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
 import { stationStopPosition } from './geometry'
 import { turnbackStationIndexes } from './infrastructure'
-import { assignServicePlan, planTurnbackDeparture } from './servicePlan'
+import { assignServicePlan, directionCruise, planTurnbackDeparture } from './servicePlan'
 import type {
   Dir,
   GameState,
@@ -115,7 +115,7 @@ function signedFromStation(s: GameState, train: TrainState, stationIdx: number, 
 }
 
 function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, ahead: boolean): number {
-  const cruise = Math.max(1, s.line!.cruise)
+  const cruise = Math.max(1, directionCruise(s, dir))
   let nearest = Infinity
   for (const train of s.trains) {
     if (train.id === selfId || train.state === 'out' || train.dir !== dir || train.depotMovement !== null) continue

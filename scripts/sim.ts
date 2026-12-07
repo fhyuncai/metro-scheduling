@@ -41,7 +41,7 @@ import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts } from '../src/game/infrastructure'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack, turnbackWaitingReason } from '../src/game/turnbacks'
-import { assignServicePlan, depotServiceHeadwayMin, fullRoundTripSeconds, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
+import { assignServicePlan, depotServiceHeadwayMin, directionCruise, fullRoundTripSeconds, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
 import { atCurrentStation } from '../src/game/train'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
 
@@ -2269,6 +2269,37 @@ function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
   return !greenCase.follow.emergencyStop && greenCase.follow.state === 'run'
 }
 
+function directionCruiseDefaultsAndChangesSpeed(): boolean {
+  const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+  const train = s.trains[0]
+  s.trains = [train]
+  train.state = 'run'
+  train.depotMovement = null
+  train.toDepot = false
+  train.dir = 0
+  train.hold = 'none'
+  train.emergencyStop = false
+  train.overrideEnabled = false
+  train.fault = null
+  train.manualVmax = null
+  train.stopIdx = 0
+  train.nextStopIdx = 1
+  train.pos = s.geo!.km[0] + 500
+  train.speed = 15
+  syncSignalSystem(s)
+  if (directionCruise(s, 0) !== s.line!.cruise || directionCruise(s, 1) !== s.line!.cruise) return false
+  applyAction(s, { type: 'setDirCruise', dir: 0, vmax: 40 / 3.6 })
+  if (Math.round(directionCruise(s, 0) * 3.6) !== 40 || directionCruise(s, 1) !== s.line!.cruise) return false
+  stepSimulation(s, 1)
+  if (train.speed >= 15) return false
+  const slowed = train.speed
+  applyAction(s, { type: 'setDirCruise', dir: 0, vmax: null })
+  if (s.dirCruise[0] !== null || directionCruise(s, 0) !== s.line!.cruise) return false
+  stepSimulation(s, 1)
+  return train.speed > slowed
+}
+
+check(directionCruiseDefaultsAndChangesSpeed(), '上行或下行运行速度默认等于线路设计速度，改低后列车减速，恢复默认后重新加速')
 check(heldBetweenStationsReturnsCleanlyAtClosing(), '区间故障或扣停列车在收班下线时应继续向前清客回库，不得在区间原地停靠锁死后车')
 check(manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(), '手动紧急停车应以最大减速度制动并降低乘客体验，完全停稳后才可解除')
 check(aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(), '绿灯目视发现前车风险时应触发紧急停车，信号红灯常规停车不应触发')

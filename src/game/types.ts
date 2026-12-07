@@ -344,6 +344,8 @@ export interface GameState {
   paused: boolean
   speed: 1 | 5 | 15
   headwayStrategy: HeadwayStrategy
+  // 各方向运行速度（米/秒）。null 表示使用线路设计速度。
+  dirCruise: [number | null, number | null]
   trains: TrainState[]
   stations: StationState[]
   // 各站各方向开始聚集候车乘客的时刻（游戏时钟）：首班车预计到达前约 20 分钟开站。
@@ -421,6 +423,7 @@ export type Action =
     }
   | { type: 'removeTrain'; trainId: string }
   | { type: 'setSpeed'; speed: 1 | 5 | 15 }
+  | { type: 'setDirCruise'; dir: Dir; vmax: number | null }
   | { type: 'setHeadwayStrategy'; strategy: HeadwayStrategy }
   | { type: 'setDepotHeadwayStrategy'; depotId: DepotId; strategy: HeadwayStrategy }
   | { type: 'openStrategy' }

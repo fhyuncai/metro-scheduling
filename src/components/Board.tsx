@@ -44,7 +44,7 @@ import {
   turnbackTrainVisibleOnTrack,
   turnbackWaitingReason,
 } from '../game/turnbacks'
-import { depotServiceHeadwayMin, plannedArrivalAt, scheduledShortTurns, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
+import { depotServiceHeadwayMin, DIR_CRUISE_KMH, directionCruise, plannedArrivalAt, scheduledShortTurns, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
 import { depotWaitingReason, trainWaitingReason } from '../game/operations'
 
 // 站点高度正好容纳一列车；这些值也用于信号闭锁的站台范围判定。
@@ -88,6 +88,7 @@ export default function Board({
   const [overrideDraft, setOverrideDraft] = useState<OverrideDraft | null>(null)
   const [expressDraft, setExpressDraft] = useState<{ trainId: string; stops: number[] } | null>(null)
   const [turnbackDraft, setTurnbackDraft] = useState<string | null>(null)
+  const [cruiseDir, setCruiseDir] = useState<Dir | null>(null)
   const closeTimer = useRef<number | null>(null)
   const boardRef = useRef<HTMLDivElement | null>(null)
   const focusStation = s.signalFocus?.stationIdx
@@ -430,7 +431,7 @@ export default function Board({
   }
   const speedLimitInfo = (t: TrainState) => {
     const sources: { label: string; vmax: number }[] = []
-    sources.push({ label: '运行计划', vmax: s.line!.cruise })
+    sources.push({ label: '方向运行速度', vmax: directionCruise(s, t.dir) })
     if (t.fault) sources.push({ label: t.fault.label, vmax: t.fault.vmax })
     const zl = zoneLimitAtPos(t.pos)
     if (zl !== null) sources.push({ label: '线路限速', vmax: zl })
@@ -1148,18 +1149,46 @@ export default function Board({
                 s.stations[stationIdx].lastArrival[d] > 0
                   ? (((s.time - s.stations[stationIdx].lastArrival[d]) / 60) * TIME_SCALE).toFixed(1)
                   : '—'
+              const defaultKmh = Math.round(s.line!.cruise * 3.6)
+              const currentKmh = Math.round(directionCruise(s, d) * 3.6)
+              const usingDefault = s.dirCruise[d] === null
+              const speeds = [...new Set([...DIR_CRUISE_KMH, defaultKmh])].sort((a, b) => a - b)
               return (
-                <div key={d} className={`wait-row ${lvl >= 3 ? 'hot' : ''}`}>
-                  <div className="wait-head">
+                <div key={d} className={`wait-row ${lvl >= 3 ? 'hot' : ''} ${cruiseDir === d ? 'open' : ''}`}>
+                  <button
+                    type="button"
+                    className="wait-head"
+                    onClick={() => setCruiseDir(cruiseDir === d ? null : d)}
+                  >
                     <span>
                       {directionTravelLabel(d)}
                     </span>
                     <b>{Math.round(w)} 人</b>
-                  </div>
+                  </button>
                   <i className="waitbar">
                     <em style={{ width: `${Math.min(100, (w / th) * 100)}%` }} />
                   </i>
-                  <small>{lvlName[lvl]} · 距上趟到站 {gap}min</small>
+                  <small>
+                    {[lvlName[lvl], `距上趟到站 ${gap}min`, `运行 ${currentKmh} km/h${usingDefault ? '（默认）' : ''}`].filter(Boolean).join(' · ')}
+                  </small>
+                  {cruiseDir === d && (
+                    <div className="dir-cruise-options" role="group" aria-label={`${directionName(d)}运行速度`}>
+                      {speeds.map((kmh) => (
+                        <button
+                          key={kmh}
+                          type="button"
+                          className={currentKmh === kmh ? 'on' : ''}
+                          onClick={() => dispatch({
+                            type: 'setDirCruise',
+                            dir: d,
+                            vmax: kmh === defaultKmh ? null : kmh / 3.6,
+                          })}
+                        >
+                          {kmh === defaultKmh ? `${kmh} 默认` : kmh}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )
             })}

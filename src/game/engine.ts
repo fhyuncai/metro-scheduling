@@ -181,6 +181,7 @@ export function initGame(cfg: GameConfig): GameState {
     paused: false,
     speed: 1,
     headwayStrategy: 'default',
+    dirCruise: [null, null],
     trains: [],
     stations: Array.from({ length: n }, makeStation),
     demandOpenAt: [],
@@ -1564,6 +1565,14 @@ export function applyAction(s: GameState, a: Action): GameState {
     case 'setSpeed':
       s.speed = a.speed
       return s
+    case 'setDirCruise': {
+      const kmh = a.vmax === null ? Math.round(s.line!.cruise * 3.6) : Math.round(a.vmax * 3.6)
+      const useDefault = a.vmax === null || kmh === Math.round(s.line!.cruise * 3.6)
+      s.dirCruise[a.dir] = useDefault ? null : a.vmax
+      const dirName = s.line!.loop ? (a.dir === 0 ? '内圈' : '外圈') : (a.dir === 0 ? '下行' : '上行')
+      addLog(s, `${dirName}运行速度${useDefault ? '恢复默认' : '设为'} ${kmh} km/h`, 'info')
+      return s
+    }
     case 'setHeadwayStrategy':
       s.headwayStrategy = a.strategy
       s.depots.forEach((depot) => { depot.dispatchStrategy = a.strategy })
