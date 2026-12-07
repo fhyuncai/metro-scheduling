@@ -6,7 +6,7 @@ import { TIME_SCALE } from './constants'
 import { buildGeo, retireAtTerminal } from './engine'
 import { createSignalSystem, syncSignalSystem } from './signals'
 import { createTurnbackFacilities } from './turnbacks'
-import { assignServicePlan } from './servicePlan'
+import { assignServicePlan, plannedFleetRequirements } from './servicePlan'
 import type { GameState } from './types'
 
 const SAVE_KEY = 'metro-scheduling.save.v1'
@@ -133,7 +133,7 @@ export function loadGame(): GameState | null {
       train.servicePlan ??= null
       train.emergencyStop = Boolean(train.emergencyStop)
       const atTerminal = !line.loop && (train.stopIdx === 0 || train.stopIdx === line.stations.length - 1)
-      if (atTerminal && (train.turnbackPhase === 'terminal' || (train.state === 'turnback' && train.turnbackAt === null))) {
+      if (atTerminal && !train.plannedCycle && train.shortTurnCycleTarget == null && (train.turnbackPhase === 'terminal' || (train.state === 'turnback' && train.turnbackAt === null))) {
         retireAtTerminal(s, train)
       }
       if (!train.servicePlan && !train.toDepot) {
@@ -160,6 +160,19 @@ export function loadGame(): GameState | null {
       depot.peakShortTurnActive ??= false
       depot.nextDepartureShortTurn ??= false
     })
+    if (s.depots.some((depot) => depot.plannedFullRemaining === undefined || depot.plannedShortRemaining === undefined)) {
+      // 旧存档只在迁移时按已投入的车底核减计划，之后不再根据在线车辆数补车。
+      const plan = plannedFleetRequirements(s)
+      for (const train of s.trains) {
+        if (!train.toDepot && !train.fault && train.state !== 'out') train.plannedCycle = true
+      }
+      for (const depot of s.depots) {
+        const assigned = s.trains.filter((train) => train.plannedCycle && train.originDepot === depot.id)
+        const short = assigned.filter((train) => train.scheduledShortTurn || train.shortTurnCycleTarget != null).length
+        depot.plannedFullRemaining = Math.max(0, plan.full[depot.id] - (assigned.length - short))
+        depot.plannedShortRemaining = Math.max(0, plan.short[depot.id] - short)
+      }
+    }
     if (!Array.isArray(s.dirCruise) || s.dirCruise.length !== 2) s.dirCruise = [null, null]
     s.events = s.events.filter((event) => EVENT_DEFS.some((def) => def.id === event.defId))
     s.slowZones = s.slowZones.filter((zone) => !zone.reason.startsWith('台风'))

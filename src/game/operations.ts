@@ -50,6 +50,8 @@ export function depotWaitingReason(s: GameState, depotId: DepotId): string {
     return depot.ready.some((vehicle) => (vehicle.readyAt ?? 0) <= s.time)
       ? '手动加开已排队，等待出库进路开放' : '手动加开已排队，等待车辆就绪'
   }
+  if (depot.plannedFullRemaining !== undefined && depot.plannedShortRemaining !== undefined &&
+    depot.plannedFullRemaining + depot.plannedShortRemaining === 0) return '计划车辆已配足'
   if (s.clock < s.endAt && depotHasPendingOriginTrain(s, depotId)) return '始发站已有待发列车'
   if (!depot.ready.some((vehicle) => (vehicle.readyAt ?? 0) <= s.time)) return '等待整备或检修车辆就绪'
   return depot.nextDispatchAt <= s.time ? '计划补车到时，等待发车条件' : '按计划等待下一次补车'

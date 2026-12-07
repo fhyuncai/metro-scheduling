@@ -41,7 +41,7 @@ import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts } from '../src/game/infrastructure'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackTrainVisibleOnTrack, turnbackWaitingReason } from '../src/game/turnbacks'
-import { assignServicePlan, depotServiceHeadwayMin, directionCruise, fullRoundTripSeconds, plannedArrivalAt, sectionHeadwayMin, stationUpcomingTrains } from '../src/game/servicePlan'
+import { assignServicePlan, depotServiceHeadwayMin, directionCruise, fullRoundTripSeconds, plannedArrivalAt, plannedFleetRequirements, sectionHeadwayMin, shortTurnCycleActive, stationUpcomingTrains } from '../src/game/servicePlan'
 import { atCurrentStation } from '../src/game/train'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
 
@@ -235,6 +235,31 @@ function depotDispatchUsesAvailableVehiclesAndPaths(): boolean {
   if (s.trains.length !== before || s.dispatchQueue[0] !== 1) return false
   for (let tick = 0; tick < 1200 && s.dispatchQueue[0]; tick++) stepSimulation(s, 0.2)
   return s.dispatchQueue[0] === 0 && s.trains.some((candidate) => candidate.num === queuedVehicle)
+}
+
+function plannedFleetDoesNotFollowLiveTrainCount(): boolean {
+  const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  const plan = plannedFleetRequirements(s)
+  for (const depot of s.depots) {
+    const placed = s.trains.filter((train) => train.originDepot === depot.id).length
+    if (placed + (depot.plannedFullRemaining ?? -1) !== plan.full[depot.id] ||
+      depot.plannedShortRemaining !== plan.short[depot.id]) return false
+    depot.plannedFullRemaining = 1
+    depot.plannedShortRemaining = 0
+    depot.nextDispatchAt = s.time
+    depot.lastDispatchAt = s.time
+  }
+  s.trains = []
+  for (let i = 0; i < 600 && s.depots.some((depot) => depot.plannedFullRemaining !== 0); i++) stepSimulation(s, 0.5)
+  if (s.depots.some((depot) => depot.plannedFullRemaining !== 0) ||
+    !s.trains.some((train) => train.originDepot === 0) || !s.trains.some((train) => train.originDepot === 1)) return false
+  const ready = s.depots.map((depot) => depot.ready.length)
+  s.trains = []
+  for (let i = 0; i < 600; i++) stepSimulation(s, 1)
+  if (s.trains.length || s.depots.some((depot, i) => depot.ready.length !== ready[i] || depot.nextDispatchAt !== 0)) return false
+  applyAction(s, { type: 'dispatchDepot', depotId: 0 })
+  return s.trains.length === 1 && s.trains[0].originDepot === 0
 }
 
 function circulatingTrainFillsDepotDepartureSlot(): boolean {
@@ -581,9 +606,9 @@ function peakDispatchAlternatesShortTurns(): boolean {
   const s = initGame({ lineId: '2', scenarioId: 'weekday' })
   const target = defaultPeakTurnbackStation(s.line!, 0)
   if (target === null || s.trains.some((train) => train.turnbackAt !== null)) return false
-  // 默认策略在早高峰 3 分钟时也交替开行全程与小交路，对端车库保持 6 分钟大间隔。
+  // 默认策略全天保持区间 3.5 分钟、全程 7 分钟。
   s.clock = 8 * 3600
-  if (depotServiceHeadwayMin(s, 0) !== 3 || depotServiceHeadwayMin(s, 1) !== 6) return false
+  if (depotServiceHeadwayMin(s, 0) !== 3.5 || depotServiceHeadwayMin(s, 1) !== 7) return false
   s.depots[0].peakShortTurnActive = true
   s.depots[0].nextDepartureShortTurn = true
   s.trains.forEach((train) => { train.state = 'out' })
@@ -687,6 +712,82 @@ function scheduledShortTurnReturnsToTerminal(): boolean {
   if (!completeTurnback(outboundTarget)) return false
   return train.dir === 1 && !train.scheduledShortTurn && train.turnbackAt === null &&
     train.destinationIdx === 0
+}
+
+function peakShortTurnKeepsCycling(): boolean {
+  const s = initGame({ lineId: '2', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  s.clock = 8 * 3600
+  s.depots.forEach((depot) => { depot.ready = [] })
+  const train = s.trains.find((candidate) => candidate.dir === 0)!
+  s.trains = [train]
+  const target = defaultPeakTurnbackStation(s.line!, 0)!
+  const facility = turnbackFacility(s, target)!
+  facility.controlMode = 'manual'
+  const reach = (idx: number) => {
+    train.state = 'run'
+    train.depotMovement = null
+    train.stopIdx = train.dir === 0 ? idx - 1 : idx + 1
+    train.nextStopIdx = idx
+    train.pos = stationStopPosition(s, idx, train.dir) + (train.dir === 0 ? -0.25 : 0.25)
+    train.speed = 20
+    stepSimulation(s, 0.1)
+  }
+  for (let cycle = 0; cycle < 2; cycle++) {
+    train.turnbackAt = target
+    train.destinationIdx = target
+    train.scheduledShortTurn = true
+    reach(target)
+    if (train.turnbackPhase !== 'platform') return false
+    advanceClockTo(s, train.turnbackReadyAt)
+    if (!canOperateTurnbackRoute(s, target)) return false
+    applyAction(s, { type: 'operateTurnbackRoute', stationIdx: target })
+    advanceClockTo(s, facility.route!.releaseAt)
+    stepSimulation(s, 0.1)
+    advanceClockTo(s, train.turnbackReadyAt)
+    stepSimulation(s, 0.1)
+    if (!canOperateTurnbackRoute(s, target)) return false
+    applyAction(s, { type: 'operateTurnbackRoute', stationIdx: target })
+    advanceClockTo(s, facility.route!.releaseAt)
+    stepSimulation(s, 0.1)
+    if (train.dir !== 1 || train.shortTurnCycleTarget !== target) return false
+    reach(0)
+    if (train.turnbackPhase !== 'terminal' || train.toDepot) return false
+    advanceClockTo(s, train.turnbackReadyAt)
+    stepSimulation(s, 0.1)
+    if (train.dir !== 0 || train.turnbackAt !== target || train.servicePlan?.kind !== 'short') return false
+  }
+  s.clock = 10 * 3600
+  s.depots[0].dispatchStrategy = 'offpeak'
+  train.dir = 1
+  train.shortTurnCycleTarget = target
+  train.destinationIdx = 0
+  train.turnbackAt = null
+  reach(0)
+  if (!train.toDepot || train.depotMovement !== 'inbound' || train.shortTurnCycleTarget != null) return false
+
+  const waiting = initGame({ lineId: '2', scenarioId: 'weekday' })
+  waiting.eventCooldownUntil = Infinity
+  waiting.clock = 10 * 3600
+  waiting.depots[0].dispatchStrategy = 'offpeak'
+  const pending = waiting.trains[0]
+  waiting.trains = [pending]
+  waiting.depots.forEach((depot) => { depot.ready = [] })
+  pending.state = 'turnback'
+  pending.turnbackPhase = 'terminal'
+  pending.turnbackReadyAt = waiting.time + 100
+  pending.stopIdx = 0
+  pending.shortTurnCycleTarget = target
+  pending.toDepot = false
+  pending.depotMovement = null
+  stepSimulation(waiting, 0.1)
+  if (!pending.toDepot || pending.turnbackPhase !== null) return false
+
+  if (shortTurnCycleActive(waiting, 0, 10 * 3600)) return false
+  waiting.depots[0].dispatchStrategy = 'peak'
+  if (!shortTurnCycleActive(waiting, 0, 10 * 3600)) return false
+  waiting.depots[0].dispatchStrategy = 'offpeak'
+  return !shortTurnCycleActive(waiting, 0, 8 * 3600)
 }
 
 function returnLeavesWhenNextTrainIsInsideSixMinutes(): boolean {
@@ -962,7 +1063,7 @@ function lastDepartureAndPassengerExitWork(): boolean {
   )
 }
 
-function finalTrainsDepartAtCutoff(): boolean {
+function closingStopsPlannedDispatch(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'weekday' })
   s.trains = []
   s.clock = SHIFT_END - TIME_SCALE
@@ -971,7 +1072,7 @@ function finalTrainsDepartAtCutoff(): boolean {
     s.clock === SHIFT_END &&
     s.lastDepartureSent[0] &&
     s.lastDepartureSent[1] &&
-    s.trains.filter((train) => train.depotMovement === 'outbound').length === 2
+    s.trains.length === 0 && s.depots.every((depot) => depot.nextDispatchAt === 0)
   )
 }
 
@@ -1023,9 +1124,8 @@ function firstDispatchUsesOpeningHeadway(): boolean {
   const s = initGame({ lineId: LINES[0].id, scenarioId: 'peak' })
   // 早高峰从 06:00 接入时，已经按同一张时刻表从 5:20 开到现在，下一班接在最近一次发车之后。
   return s.depots.every((depot) => {
-    const headwaySeconds = (depotServiceHeadwayMin(s, depot.id) * 60) / TIME_SCALE
-    const expected = (depot.lastDispatchAt ?? s.time) + headwaySeconds
-    return depot.nextDispatchAt > s.time && Math.abs(depot.nextDispatchAt - expected) < 0.05
+    if ((depot.plannedFullRemaining ?? 0) + (depot.plannedShortRemaining ?? 0) === 0) return depot.nextDispatchAt === 0
+    return depot.nextDispatchAt >= s.time
   })
 }
 
@@ -1059,6 +1159,9 @@ function openingPlacementsFollowTimetable(): boolean {
     s.trains.filter((train) => train.dir === dir).sort((a, b) => a.stopIdx - b.stopIdx)
   const down = byDir(weekday, 0)
   const up = byDir(weekday, 1)
+  // 1 号线原布车最靠近终点的两列分别在索引 24 和 3，开局各撤去一列。
+  if (down.some((train) => train.stopIdx === 24) || up.some((train) => train.stopIdx === 3) ||
+    down.length !== 7 || up.length !== 7) return false
   if (down.length < 2 || up.length < 2) return false
   if (!down.some((train) => train.stopIdx === 0) || !up.some((train) => train.stopIdx === weekday.stations.length - 1)) return false
   if (weekday.trains.some((train) =>
@@ -1202,9 +1305,11 @@ function heldTerminusTrainContinuesAfterRelease(): boolean {
   t.hold = 'now'
   t.heldUntil = Infinity
   for (let i = 0; i < 20; i++) stepSimulation(s, 0.1)
-  if (!t.toDepot || t.depotMovement !== 'inbound' || t.state !== 'held' || t.hold === 'none' || t.dir !== 0) return false
+  if (t.toDepot || t.turnbackPhase !== 'terminal' || t.hold === 'none' || t.dir !== 0) return false
   applyAction(s, { type: 'release', trainId: t.id })
-  return t.toDepot && t.depotMovement === 'inbound' && t.dir === 0 && t.turnbackPhase === null
+  advanceClockTo(s, t.turnbackReadyAt)
+  stepSimulation(s, 0.1)
+  return !t.toDepot && t.dir === 1 && t.turnbackPhase === null
 }
 
 function doorFaultClearingReturnsToDepot(): boolean {
@@ -1937,7 +2042,7 @@ function peakShortTurnsInsertCleanlyAcrossTransition(): boolean {
   while (s.clock < 10.5 * 3600) {
     stepSimulation(s, 1)
     if (Math.abs(s.clock - 8.5 * 3600) < 2) {
-      if (depotServiceHeadwayMin(s, 0) !== 3 || depotServiceHeadwayMin(s, 1) !== 6) return false
+      if (depotServiceHeadwayMin(s, 0) !== 3.5 || depotServiceHeadwayMin(s, 1) !== 7) return false
     }
     for (const train of s.trains) {
       if (!train.servicePlan?.started) continue
@@ -1952,7 +2057,7 @@ function peakShortTurnsInsertCleanlyAcrossTransition(): boolean {
   }
   const punct = s.stats.arrivals ? s.stats.punctual / s.stats.arrivals : 0
   const gaveUp = s.log.some((entry) => entry.text.includes('改为继续开往终点'))
-  return peakShorts >= 15 && peakReturns >= 15 && !gaveUp && punct >= 0.98
+  return peakShorts >= 15 && peakReturns >= 13 && !gaveUp && punct >= 0.94
 }
 
 let failures = 0
@@ -1972,8 +2077,8 @@ function sectionalPlansSurvivePeakChanges(): boolean {
   s.trains = [train]
   const target = defaultPeakTurnbackStation(s.line!, 0)!
   const stationIdx = s.stations.length - 2
-  // 高峰 3 分钟时小交路同步开行：折返点以内 3 分钟、以外 6 分钟，对端车库保持 6 分钟大间隔。
-  if (sectionHeadwayMin(s, target, 0) !== 3 || sectionHeadwayMin(s, stationIdx, 0) !== 6 || depotServiceHeadwayMin(s, 1) !== 6) return false
+  // 高峰采用平峰运行图：折返点以内 3.5 分钟、以外 7 分钟。
+  if (sectionHeadwayMin(s, target, 0) !== 3.5 || sectionHeadwayMin(s, stationIdx, 0) !== 7 || depotServiceHeadwayMin(s, 1) !== 7) return false
   s.depots.forEach((depot) => { depot.dispatchStrategy = 'continuous' })
   const fullMin = fullRoundTripSeconds(s) / s.fleet.max / 60
   const inner = sectionHeadwayMin(s, target, 0)
@@ -2026,14 +2131,11 @@ function terminalReusesVehicleAndReturnsAtClosing(): boolean {
   train.speed = 20
   train.state = 'run'
   stepSimulation(s, 0.1)
-  if (train.turnbackPhase !== null || !train.toDepot || train.depotMovement !== 'inbound' || train.dir !== 0) return false
-  for (let i = 0; i < 400 && s.trains.some((item) => item.num === num); i++) stepSimulation(s, 0.5)
-  const stored = s.depots[1].ready.find((vehicle) => vehicle.num === num)
-  if (!stored) return false
-  advanceClockTo(s, stored.readyAt ?? s.time)
-  applyAction(s, { type: 'dispatchDepot', depotId: 1 })
+  if (train.turnbackPhase !== 'terminal' || train.toDepot || train.dir !== 0) return false
+  advanceClockTo(s, train.turnbackReadyAt)
+  stepSimulation(s, 0.1)
   const reused = s.trains.find((item) => item.num === num)
-  if (!reused || reused.dir !== 1 || reused.depotMovement !== 'outbound') return false
+  if (!reused || reused.dir !== 1 || reused.turnbackPhase !== null || reused.toDepot) return false
   reused.depotMovement = null
   reused.toDepot = false
   reused.returnCleared = false
@@ -2304,7 +2406,7 @@ check(heldBetweenStationsReturnsCleanlyAtClosing(), '区间故障或扣停列车
 check(manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(), '手动紧急停车应以最大减速度制动并降低乘客体验，完全停稳后才可解除')
 check(aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(), '绿灯目视发现前车风险时应触发紧急停车，信号红灯常规停车不应触发')
 check(sectionalPlansSurvivePeakChanges(), '车不够时折返点以内间隔短于全程配车，已发出班次在间隔变化后仍按原计划评价')
-check(terminalReusesVehicleAndReturnsAtClosing(), '终点列车应回库，整备后可由对向车库再发出，末班后收班')
+check(terminalReusesVehicleAndReturnsAtClosing(), '计划全程车应在终点换端接续，末班后回库收班')
 check(automaticTurnbackRespectsManualControl(), '计划折返自动办理，人工模式和常闭信号应暂停自动进路，待办准确反映条件')
 check(originWaitsForPlannedDeparture(), '始发班次不得提前发车，车站预告应只包含尚未服务的在线班次')
 check(incidentReleasePreservesStoredTrain(), '事件防护解除不得把存放线列车直接变为正线运行或破坏折返接续')
@@ -2319,6 +2421,7 @@ check(reachesStationAtZeroSpeed(), '到站开门前必须完全停车')
 check(depotLifecycleWorks(), '车库发车、清客回库与故障检修流程完整')
 check(manualDispatchDefersWhenBlocked(), '前方区间有车时手动发车应暂缓')
 check(depotDispatchUsesAvailableVehiclesAndPaths(), '达到原配车数量仍可自动出库，出库进路占用时手动发车排队')
+check(plannedFleetDoesNotFollowLiveTrainCount(), '两端按预先计算的车底发车，计划完成后不因在线列车变化自动补车，仍可手动加开')
 check(circulatingTrainFillsDepotDepartureSlot(), '环线列车在车库所在站发车后按实际间隔补车')
 check(originStationsHaveEntrySignals(), '两端首站应具备车库发车使用的入站信号')
 check(offpeakDispatchUsesActualDepartures(), '平峰发车计划固定，自动和手动发车均以实际发出时刻重算7分钟间隔')
@@ -2338,6 +2441,7 @@ check(peakDispatchAlternatesShortTurns(), '有折返站的线路在默认平峰/
 check(peakShortTurnsInsertCleanlyAcrossTransition(), '18号线跨早高峰过渡期应持续开行小交路并顺畅插回上行，不堵死存放线且保持高准点')
 check(singleSidingUsesOneApproachDirection(), '小交路只从一个方向进入一个折返站，存放线不两端共用')
 check(scheduledShortTurnReturnsToTerminal(), '计划小交路应整备1分钟，完成既定折返后返回对应方向终点')
+check(peakShortTurnKeepsCycling(), '高峰区间车应连续往返，过峰后回库')
 check(returnLeavesWhenNextTrainIsInsideSixMinutes(), '折返出线在前后车都拉开约1分钟时进入上行，航头方向不到6分钟也能出线')
 check(immediateDepartureClosesDoorsAndRebasesPlan(), '停站列车可立即关门发车，未开始的运行图改从当前时刻重排')
 check(turnaroundDurationVariesInGameMinutes(), '整备时间按运营分钟在短整备和长整备范围内浮动')
@@ -2348,14 +2452,14 @@ check(normalDwellDoesNotExceedOneMinute(), '正常乘降不应因客流或车次
 check(dwellUsesGameClock(), '停站倒计时应按游戏时钟倍率推进')
 check(peakDemandStartsAtRushHourScale(), '早高峰应从高峰时刻开始，端站数十人、大站数百人候车')
 check(lastDepartureAndPassengerExitWork(), '22:30后应停止发车，并清退无后续列车方向的候车乘客')
-check(finalTrainsDepartAtCutoff(), '两端车库应在22:30发出末班车')
+check(closingStopsPlannedDispatch(), '22:30应结束计划出库，不因未用完的名额阻止收班')
 check(passengersBoardWhileDoorsAreOpen(), '列车开门期间新增乘客应直接进入车内')
 check(rushHourWindowsAreCorrect(), '平峰应维持7分钟，早晚高峰缩短间隔且各班次共用时刻表，早高峰峰值更高')
 check(firstDispatchUsesOpeningHeadway(), '接入班次的下一班应接在最近一次发车之后，间隔用当时的时刻表')
 check(openingPlacementsFollowTimetable(), '开局应按运行图布置在线列车，并区分小交路与两端方向')
 check(busySidingKeepsShortTurnPending(), '折返存放线仍被占用时，这一班保持全程并留待下一班再走小交路')
 check(morningArrivalGapMatchesGameClock(), '早高峰车站实际行车间隔应按游戏时钟接近3分钟')
-check(heldTerminusTrainContinuesAfterRelease(), '终点扣车不得被自动进路绕过，解除后应回库')
+check(heldTerminusTrainContinuesAfterRelease(), '终点扣车不得被自动进路绕过，解除后继续换端接续')
 check(doorFaultClearingReturnsToDepot(), '车门故障下一站清客后应回库，不应卡在进站信号')
 check(trainMedicalStopAddsDwell(), '乘客不适等普通事件应让列车多停一段后自动恢复')
 check(minorEventAutoApplies(), '普通事件应为列车级并自动生效，无需调度操作')

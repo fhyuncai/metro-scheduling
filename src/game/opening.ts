@@ -1,6 +1,8 @@
 import {
   BASE_DWELL,
+  BLOCK_LEN,
   DEPOT_APPROACH,
+  OFFPEAK_HEADWAY,
   SHIFT_START,
   TERMINUS_DWELL,
   TIME_SCALE,
@@ -20,11 +22,12 @@ import {
   computeNextDepotDispatchClock,
   depotApproachDistance,
   depotServiceHeadwayMinAt,
-  desiredServiceFleet,
   integrateRunProgress,
   plannedRunSeconds,
+  plannedFleetRequirements,
   predictStationArrival,
   scheduledShortTurns,
+  shortTurnCycleActive,
   sectionRunDistance,
   shortTurnDirAndTarget,
   stationDwellSeconds,
@@ -54,6 +57,7 @@ type DutyState =
   | { type: 'tb-entering'; t0: number; t1: number; idx: number }
   | { type: 'tb-stored'; t0: number; t1: number; idx: number; platformDepart: number }
   | { type: 'tb-exiting'; t0: number; t1: number; idx: number; platformDepart: number }
+  | { type: 'terminal-turnback'; t0: number; t1: number; idx: number }
   | { type: 'inbound-dwell'; t0: number; t1: number; idx: number; depotId: DepotId }
   | { type: 'inbound-run'; t0: number; t1: number; depotId: DepotId; fromPos: number; toPos: number }
 
@@ -66,6 +70,8 @@ interface Duty {
   destinationIdx: number
   turnbackAt: number | null
   scheduledShortTurn: boolean
+  shortTurnCycleTarget?: number | null
+  plannedCycle?: boolean
   plan: TripPlan
   state: DutyState
   token: number
@@ -82,6 +88,8 @@ interface DepotSim {
   nextShort: boolean
   token: number
   waitingVehicle: boolean
+  fullRemaining: number
+  shortRemaining: number
   shortReturnSlots?: number[]
 }
 
@@ -99,7 +107,7 @@ interface SimEvent {
 }
 
 // 各班次共用 5:20 运行图：按当时时刻表间隔把双向列车均匀停在各站，统一 5:25 发车。
-// 更晚的开局把这张图快进到值乘开始时刻。之后车库始终按时刻表间隔续发。
+// 更晚的开局把这张图快进到值乘开始时刻，并保留计划中尚未出库的车底数。
 export function seedOpeningService(s: GameState) {
   const now = s.clock
   const scenario = s.cfg!.scenarioId
@@ -116,7 +124,10 @@ export function seedOpeningService(s: GameState) {
     nextShort: false,
     token: 0,
     waitingVehicle: false,
+    fullRemaining: 0,
+    shortRemaining: 0,
   }))
+  const fleetPlan = plannedFleetRequirements(s)
   const sidingFree = new Map<number, number>()
   const duties: Duty[] = []
   let dutySerial = 0
@@ -186,15 +197,6 @@ export function seedOpeningService(s: GameState) {
     last,
     shortPair ? sims[shortPair.dir].shortReturnSlots : undefined,
   )
-  const fleetLimit = (at: number) => {
-    const saved = s.clock
-    s.clock = at
-    try {
-      return desiredServiceFleet(s)
-    } finally {
-      s.clock = saved
-    }
-  }
   const bookShortTurn = (depotId: DepotId, at: number, earliest: number) => {
     const sim = sims[depotId]
     const headway = headwayMin(scenario, at)
@@ -230,6 +232,7 @@ export function seedOpeningService(s: GameState) {
     if (duty.stowed) return false
     const station = depotStation(depotId)
     const state = duty.state
+    if (state.type === 'terminal-turnback' && state.idx === station) return true
     if (state.type === 'approach' && duty.originDepot === depotId) return true
     if (state.type === 'inbound-dwell' && state.idx === station && duty.dir === depotId) return true
     if (state.type === 'entry-hold' && state.idx === station && duty.dir === depotId) return true
@@ -237,9 +240,6 @@ export function seedOpeningService(s: GameState) {
       (!duty.plan.started || duty.pendingLap)) return true
     return false
   }
-  const serviceCount = () => duties.filter((duty) =>
-    !duty.stowed && duty.state.type !== 'inbound-dwell' && duty.state.type !== 'inbound-run',
-  ).length
   // 同一到站方向的站台只能停一列车。后车停在进站信号前，直到前车离开站台。
   const arrivalRelease = (duty: Duty, idx: number, at: number) => {
     const selfT0 = duty.state.type === 'entry-hold' ? duty.state.t0 : Number.POSITIVE_INFINITY
@@ -248,7 +248,7 @@ export function seedOpeningService(s: GameState) {
     for (const other of duties) {
       if (other === duty || other.stowed || other.dir !== duty.dir) continue
       const state = other.state
-      const onPlatform = (state.type === 'inbound-dwell' || state.type === 'dwell') &&
+      const onPlatform = (state.type === 'inbound-dwell' || state.type === 'dwell' || state.type === 'terminal-turnback') &&
         state.idx === idx
       const ahead = state.type === 'entry-hold' && state.idx === idx &&
         (state.t0 < selfT0 || (state.t0 === selfT0 && other.id < duty.id))
@@ -280,6 +280,12 @@ export function seedOpeningService(s: GameState) {
     if (terminal && idx === duty.destinationIdx) {
       if (holdForPlatform(duty, idx, at)) return
       const depotId: DepotId = idx === 0 ? 0 : 1
+      if (at < s.endAt && (duty.plannedCycle && duty.shortTurnCycleTarget == null ||
+        duty.shortTurnCycleTarget != null && shortTurnCycleActive(s, depotId, at))) {
+        arm(duty, { type: 'terminal-turnback', t0: at, t1: at + TURNBACK_CLEAR_SECONDS + TURNBACK_CHANGE_SECONDS, idx })
+        return
+      }
+      duty.shortTurnCycleTarget = null
       arm(duty, { type: 'inbound-dwell', t0: at, t1: at + TERMINUS_DWELL, idx, depotId })
       return
     }
@@ -287,9 +293,9 @@ export function seedOpeningService(s: GameState) {
       if (holdForPlatform(duty, idx, at)) return
       const physical = stationDwellSeconds(s, idx)
       const ready = at + physical
-      // 环线没有终点站。回到车库所在站时按当前间隔接续；间隔拉大后多出来的车回库。
+      // 环线没有终点站。回到车库所在站时按当前间隔接续。
       const slot = Math.max(ready, nextLeave(sims[duty.dir].lastDispatch, duty.dir))
-      if (at >= s.endAt || (serviceCount() > fleetLimit(at) && slot > ready + 1)) {
+      if (at >= s.endAt) {
         arm(duty, { type: 'inbound-dwell', t0: at, t1: at + TERMINUS_DWELL, idx, depotId: duty.dir })
         return
       }
@@ -330,6 +336,8 @@ export function seedOpeningService(s: GameState) {
     startRun(duty, at, idx)
   }
   const launch = (depotId: DepotId, at: number) => {
+    const sim = sims[depotId]
+    if (sim.fullRemaining + sim.shortRemaining <= 0) return
     const vehicleIdx = pools[depotId].findIndex((vehicle) => (vehicle.readyAt ?? -Infinity) <= at)
     if (vehicleIdx < 0) {
       sims[depotId].waitingVehicle = true
@@ -337,10 +345,25 @@ export function seedOpeningService(s: GameState) {
       if (nextReady < Infinity) scheduleDepot(depotId, Math.max(at + 1e-3, nextReady))
       return
     }
-    const [vehicle] = pools[depotId].splice(vehicleIdx, 1)
-    sims[depotId].waitingVehicle = false
     const approach = plannedRunSeconds(s, depotApproachDistance(s, depotId))
-    const booked = bookShortTurn(depotId, at, at + approach + TERMINUS_DWELL)
+    let booked: { originDepart: number; target: number | null }
+    if (sim.shortRemaining === 0) {
+      const originDepart = Math.max(at + approach + TERMINUS_DWELL, sim.lastOrigin + gapMin(depotId, at) * 60)
+      sim.lastOrigin = originDepart
+      sim.nextShort = true
+      booked = { originDepart, target: null }
+    } else {
+      if (sim.fullRemaining === 0) sim.nextShort = true
+      booked = bookShortTurn(depotId, at, at + approach + TERMINUS_DWELL)
+      if (booked.target === null && sim.fullRemaining === 0) {
+        scheduleDepot(depotId, nextLeave(at, depotId))
+        return
+      }
+    }
+    const [vehicle] = pools[depotId].splice(vehicleIdx, 1)
+    sim.waitingVehicle = false
+    if (booked.target === null) sim.fullRemaining--
+    else sim.shortRemaining--
     const origin = depotStation(depotId)
     const duty: Duty = {
       id: dutySerial++,
@@ -351,6 +374,7 @@ export function seedOpeningService(s: GameState) {
       destinationIdx: booked.target ?? (depotId === 0 ? n - 1 : 0),
       turnbackAt: booked.target,
       scheduledShortTurn: booked.target !== null,
+      plannedCycle: true,
       plan: {
         originIdx: origin,
         departureAt: booked.originDepart,
@@ -367,7 +391,8 @@ export function seedOpeningService(s: GameState) {
     duties.push(duty)
     arm(duty, duty.state)
     sims[depotId].lastDispatch = at
-    scheduleDepot(depotId, nextLeave(at, depotId))
+    if (sim.fullRemaining + sim.shortRemaining > 0) scheduleDepot(depotId, nextLeave(at, depotId))
+    else sim.nextDispatch = 0
   }
   const onDuty = (duty: Duty, at: number) => {
     const state = duty.state
@@ -403,6 +428,7 @@ export function seedOpeningService(s: GameState) {
     }
     if (state.type === 'tb-entering') {
       const platformDepart = at + RETURN_DEPARTURE_AFTER_ENTER_SECONDS
+      duty.shortTurnCycleTarget = duty.scheduledShortTurn ? state.idx : null
       duty.dir = duty.dir === 0 ? 1 : 0
       duty.scheduledShortTurn = false
       duty.turnbackAt = state.idx
@@ -434,6 +460,51 @@ export function seedOpeningService(s: GameState) {
       })
       return
     }
+    if (state.type === 'terminal-turnback') {
+      const depotId: DepotId = state.idx === 0 ? 0 : 1
+      const target = duty.shortTurnCycleTarget
+      if (at >= s.endAt || (target != null && !shortTurnCycleActive(s, depotId, at))) {
+        duty.shortTurnCycleTarget = null
+        arm(duty, { type: 'inbound-dwell', t0: at, t1: at + TERMINUS_DWELL, idx: state.idx, depotId })
+        return
+      }
+      const previousDir = duty.dir
+      duty.dir = depotId
+      const platformUntil = arrivalRelease(duty, state.idx, at)
+      if (platformUntil !== null) {
+        duty.dir = previousDir
+        arm(duty, { ...state, t1: Math.max(at + 1e-3, platformUntil) })
+        return
+      }
+      const sim = sims[depotId]
+      if (target == null) {
+        const departureAt = Math.max(at + BASE_DWELL, sim.lastOrigin + gapMin(depotId, at) * 60)
+        sim.lastOrigin = departureAt
+        duty.turnbackAt = null
+        duty.destinationIdx = depotId === 0 ? n - 1 : 0
+        duty.scheduledShortTurn = false
+        duty.plan = { originIdx: state.idx, departureAt, kind: 'full', started: false,
+          trip: duty.plan.trip + 1, originDwell: BASE_DWELL }
+        arm(duty, { type: 'dwell', t0: at, t1: departureAt, idx: state.idx, physical: BASE_DWELL })
+        return
+      }
+      const travel = predictStationArrival(s, state.idx, depotId, 0, target)
+      const departureAt = Math.max(at + BASE_DWELL, sim.lastOrigin + gapMin(depotId, at) * 60,
+        (sidingFree.get(target) ?? -Infinity) - TURNBACK_CLEAR_SECONDS - travel)
+      sim.lastOrigin = departureAt
+      sim.peakActive = true
+      sim.nextShort = false
+      sidingFree.set(target, departureAt + travel + SIDING_RELEASE_AFTER_ARRIVAL)
+      sim.shortReturnSlots = (sim.shortReturnSlots ?? []).filter((slot) => slot >= at - 3600)
+      sim.shortReturnSlots.push(departureAt + turnbackTimingOffset(s, depotId, target).shortOriginToTb)
+      duty.turnbackAt = target
+      duty.destinationIdx = target
+      duty.scheduledShortTurn = true
+      duty.plan = { originIdx: state.idx, departureAt, kind: 'short', started: false,
+        trip: duty.plan.trip + 1, originDwell: BASE_DWELL }
+      arm(duty, { type: 'dwell', t0: at, t1: departureAt, idx: state.idx, physical: BASE_DWELL })
+      return
+    }
     if (state.type === 'inbound-dwell') {
       const fromPos = stationStopPosition(s, state.idx, duty.dir)
       const toPos = pocket(state.depotId)
@@ -455,7 +526,7 @@ export function seedOpeningService(s: GameState) {
   // 5:20 的布车仍按时刻表间隔均匀停站，全部全程，统一 5:25 发车。
   // 默认策略且间隔不少于 6 分钟时，发小交路的那端下一班在正中加开区间车。
   const openingDepart = 5 * 3600 + 25 * 60
-  const headwaySec = headwayMin(scenario, SHIFT_START) * 60
+  const headwaySec = OFFPEAK_HEADWAY * 60
   {
     const remainderToStart = (from: number, dir: Dir) => {
       const start = depotStation(dir)
@@ -488,7 +559,8 @@ export function seedOpeningService(s: GameState) {
         }
         idx = next
       }
-      return origins
+    if (!loop && origins.length > 1) origins.pop()
+    return origins
     }
     for (const dir of [0, 1] as Dir[]) {
       const depotId: DepotId = dir
@@ -507,6 +579,7 @@ export function seedOpeningService(s: GameState) {
           destinationIdx,
           turnbackAt: null,
           scheduledShortTurn: false,
+          plannedCycle: true,
           plan: {
             originIdx,
             departureAt: openingDepart,
@@ -521,12 +594,15 @@ export function seedOpeningService(s: GameState) {
           pendingLap: false,
         }
         duties.push(duty)
+        sims[depotId].fullRemaining++
         arm(duty, duty.state)
       }
       sims[depotId].lastDispatch = openingDepart
       scheduleDepot(depotId, nextLeave(openingDepart, depotId))
     }
     for (const depotId of [0, 1] as DepotId[]) {
+      sims[depotId].fullRemaining = Math.max(0, fleetPlan.full[depotId] - sims[depotId].fullRemaining)
+      sims[depotId].shortRemaining = fleetPlan.short[depotId]
       const headway = headwayMin(scenario, openingDepart)
       if (!scheduledShortTurns(s, depotId, headway, openingDepart)) continue
       sims[depotId].peakActive = true
@@ -565,6 +641,37 @@ export function seedOpeningService(s: GameState) {
 
   const active = duties.filter((duty) => !duty.stowed).sort((a, b) => a.launchIndex - b.launchIndex)
   for (const duty of active) placeDuty(s, duty, now, gameToReal)
+  // 回放只近似闭塞过程；接入时将同向运行列车拉开，避免初始车身重叠。
+  {
+    for (const dir of [0, 1] as Dir[]) {
+      const trains = s.trains.filter((train) => train.dir === dir && train.state !== 'out' &&
+        !['stored', 'awaiting_out', 'exiting'].includes(train.turnbackPhase ?? ''))
+      for (let pass = 0; pass < trains.length; pass++) {
+        let adjusted = false
+        trains.sort((a, b) => dir === 0 ? b.pos - a.pos : a.pos - b.pos)
+        for (let i = 1; i <= (loop ? trains.length : trains.length - 1); i++) {
+          const lead = trains[(i - 1) % trains.length]
+          const train = trains[i % trains.length]
+          let distance = dir === 0 ? lead.pos - train.pos : train.pos - lead.pos
+          if (loop) distance = ((distance % s.geo!.total) + s.geo!.total) % s.geo!.total
+          const safeDistance = TRAIN_LEN + BLOCK_LEN
+          if (distance >= safeDistance - 0.01) continue
+          if (train.state === 'run' && train.depotMovement === null) {
+            train.speed = 0
+            train.pos = lead.pos + (dir === 0 ? -1 : 1) * safeDistance
+            if (loop) train.pos = ((train.pos % s.geo!.total) + s.geo!.total) % s.geo!.total
+            adjusted = true
+          } else if (lead.state === 'run' && lead.depotMovement === null) {
+            lead.speed = 0
+            lead.pos = train.pos + (dir === 0 ? 1 : -1) * safeDistance
+            if (loop) lead.pos = ((lead.pos % s.geo!.total) + s.geo!.total) % s.geo!.total
+            adjusted = true
+          }
+        }
+        if (!adjusted) break
+      }
+    }
+  }
   for (const depot of s.depots) {
     const sim = sims[depot.id]
     depot.ready = pools[depot.id].map((vehicle) => ({
@@ -574,7 +681,9 @@ export function seedOpeningService(s: GameState) {
     depot.lastDispatchAt = gameToReal(sim.lastDispatch)
     depot.peakShortTurnActive = sim.peakActive
     depot.nextDepartureShortTurn = sim.nextShort
-    depot.nextDispatchAt = gameToReal(sim.nextDispatch)
+    depot.plannedFullRemaining = sim.fullRemaining
+    depot.plannedShortRemaining = sim.shortRemaining
+    depot.nextDispatchAt = sim.fullRemaining + sim.shortRemaining > 0 ? gameToReal(sim.nextDispatch) : 0
     s.nextDep[depot.id] = depot.nextDispatchAt
     if (sim.lastService > -Infinity) depot.lastServiceDepartureAt = gameToReal(sim.lastService)
     if (sim.shortReturnSlots?.length) depot.shortReturnSlots = sim.shortReturnSlots
@@ -597,6 +706,8 @@ function placeDuty(
     destinationIdx: number
     turnbackAt: number | null
     scheduledShortTurn: boolean
+    shortTurnCycleTarget?: number | null
+    plannedCycle?: boolean
     pendingLap: boolean
     plan: TripPlan
     state: DutyState
@@ -605,6 +716,8 @@ function placeDuty(
   gameToReal: (game: number) => number,
 ) {
   const train = blankTrain(s, duty)
+  train.shortTurnCycleTarget = duty.shortTurnCycleTarget ?? null
+  train.plannedCycle = duty.plannedCycle ?? false
   const state = duty.state
   const cruise = s.line!.cruise
   if (state.type === 'approach') {
@@ -676,6 +789,15 @@ function placeDuty(
     train.stopIdx = prev
     train.nextStopIdx = state.idx
     train.statusNote = '入站信号红灯，停车等待'
+  } else if (state.type === 'terminal-turnback') {
+    train.pos = stationStopPosition(s, state.idx, duty.dir)
+    train.state = 'turnback'
+    train.turnbackPhase = 'terminal'
+    train.turnbackReadyAt = gameToReal(state.t1)
+    train.stopIdx = state.idx
+    train.nextStopIdx = state.idx
+    train.pax = 0
+    train.statusNote = '终点清客换端中'
   } else if (state.type === 'tb-platform' || state.type === 'tb-entering') {
     train.pos = stationStopPosition(s, state.idx, duty.dir)
     train.speed = 0

@@ -90,6 +90,8 @@ export interface TrainState {
   turnbackReadyAt: number
   destinationIdx: number
   scheduledShortTurn: boolean
+  shortTurnCycleTarget?: number | null
+  plannedCycle?: boolean
   servicePlan: TrainServicePlan | null
 }
 
@@ -324,6 +326,8 @@ export interface DepotState {
   peakShortTurnActive: boolean
   nextDepartureShortTurn: boolean
   shortReturnSlots?: number[]
+  plannedFullRemaining?: number
+  plannedShortRemaining?: number
 }
 
 export interface GameConfig {

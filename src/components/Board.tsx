@@ -502,17 +502,22 @@ export default function Board({
   return (
     <div className="board-scroll" ref={boardRef}>
       <div className="board-head">
-        {s.line!.loop ? (
-          <>
-            <span className="dir-tag">↑ 内圈</span>
-            <span className="dir-tag">外圈 ↓</span>
-          </>
-        ) : (
-          <>
-            <span className="dir-tag">↑ 上行 往{s.line!.stations[0].name}</span>
-            <span className="dir-tag">下行 往{s.line!.stations[n - 1].name} ↓</span>
-          </>
-        )}
+        {(s.line!.loop
+          ? ([{ dir: 0, label: '↑ 内圈' }, { dir: 1, label: '外圈 ↓' }] as const)
+          : ([
+              { dir: 1, label: `↑ 上行 往${s.line!.stations[0].name}` },
+              { dir: 0, label: `下行 往${s.line!.stations[n - 1].name} ↓` },
+            ] as const)
+        ).map(({ dir, label }) => (
+          <button
+            key={dir}
+            type="button"
+            className="dir-tag"
+            onClick={() => setCruiseDir(dir)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
       <div className="board" style={{ height }}>
         <div className="rail rail-d" style={{ top: DEPOT_H, height: lineHeight, background: s.line!.color }} />
@@ -1149,46 +1154,18 @@ export default function Board({
                 s.stations[stationIdx].lastArrival[d] > 0
                   ? (((s.time - s.stations[stationIdx].lastArrival[d]) / 60) * TIME_SCALE).toFixed(1)
                   : '—'
-              const defaultKmh = Math.round(s.line!.cruise * 3.6)
-              const currentKmh = Math.round(directionCruise(s, d) * 3.6)
-              const usingDefault = s.dirCruise[d] === null
-              const speeds = [...new Set([...DIR_CRUISE_KMH, defaultKmh])].sort((a, b) => a - b)
               return (
-                <div key={d} className={`wait-row ${lvl >= 3 ? 'hot' : ''} ${cruiseDir === d ? 'open' : ''}`}>
-                  <button
-                    type="button"
-                    className="wait-head"
-                    onClick={() => setCruiseDir(cruiseDir === d ? null : d)}
-                  >
+                <div key={d} className={`wait-row ${lvl >= 3 ? 'hot' : ''}`}>
+                  <div className="wait-head">
                     <span>
                       {directionTravelLabel(d)}
                     </span>
                     <b>{Math.round(w)} 人</b>
-                  </button>
+                  </div>
                   <i className="waitbar">
                     <em style={{ width: `${Math.min(100, (w / th) * 100)}%` }} />
                   </i>
-                  <small>
-                    {[lvlName[lvl], `距上趟到站 ${gap}min`, `运行 ${currentKmh} km/h${usingDefault ? '（默认）' : ''}`].filter(Boolean).join(' · ')}
-                  </small>
-                  {cruiseDir === d && (
-                    <div className="dir-cruise-options" role="group" aria-label={`${directionName(d)}运行速度`}>
-                      {speeds.map((kmh) => (
-                        <button
-                          key={kmh}
-                          type="button"
-                          className={currentKmh === kmh ? 'on' : ''}
-                          onClick={() => dispatch({
-                            type: 'setDirCruise',
-                            dir: d,
-                            vmax: kmh === defaultKmh ? null : kmh / 3.6,
-                          })}
-                        >
-                          {kmh === defaultKmh ? `${kmh} 默认` : kmh}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  <small>{lvlName[lvl]} · 距上趟到站 {gap}min</small>
                 </div>
               )
             })}
@@ -1590,6 +1567,41 @@ export default function Board({
           </div>
         </div>
       )}
+
+      {cruiseDir !== null && (() => {
+        const defaultKmh = Math.round(s.line!.cruise * 3.6)
+        const currentKmh = Math.round(directionCruise(s, cruiseDir) * 3.6)
+        const speeds = [...new Set([...DIR_CRUISE_KMH, defaultKmh])].sort((a, b) => a - b)
+        return (
+          <div className="modal-mask" onClick={() => setCruiseDir(null)}>
+            <div className="modal cruise-modal" onClick={(event) => event.stopPropagation()}>
+              <div className="modal-head">
+                <h3>{directionName(cruiseDir)}运行速度</h3>
+                <button className="evlog-close" type="button" onClick={() => setCruiseDir(null)}>关闭</button>
+              </div>
+              <p className="cruise-current">
+                当前 {currentKmh} km/h{s.dirCruise[cruiseDir] === null ? '，使用线路默认速度' : ''}
+              </p>
+              <div className="dir-cruise-options" role="group" aria-label={`${directionName(cruiseDir)}运行速度`}>
+                {speeds.map((kmh) => (
+                  <button
+                    key={kmh}
+                    type="button"
+                    className={currentKmh === kmh ? 'on' : ''}
+                    onClick={() => dispatch({
+                      type: 'setDirCruise',
+                      dir: cruiseDir,
+                      vmax: kmh === defaultKmh ? null : kmh / 3.6,
+                    })}
+                  >
+                    {kmh === defaultKmh ? `${kmh} 默认` : `${kmh}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )
+      })()}
 
       {speedLimitTrain && (
         <div className="confirm-mask" onClick={() => setSpeedLimitTrain(null)}>

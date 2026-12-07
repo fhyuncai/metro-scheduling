@@ -1,5 +1,5 @@
 export const SHIFT_START = 5 * 3600 + 20 * 60
-// 末班车从两端车库发出的截止时刻；线上列车全部回库后才结束游戏。
+// 停止计划出库和站台接续的时刻；线上列车全部回库后才结束游戏。
 export const SHIFT_END = 22 * 3600 + 30 * 60
 
 export const ACCEL = 1.1

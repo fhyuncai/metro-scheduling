@@ -40,7 +40,6 @@ import {
   demandFactor,
   dirSplit,
   effectiveDepotHeadwayMin,
-  effectiveHeadwayMin,
   headwayMin,
   offPeakDemandScale,
   scenarioStartTime,
@@ -77,6 +76,7 @@ import {
   planDepotTrain,
   plannedArrivalAt,
   selectScheduledTurnback,
+  shortTurnCycleActive,
   shortTurnDirAndTarget,
 } from './servicePlan'
 import { seedOpeningService } from './opening'
@@ -485,7 +485,16 @@ function arrive(s: GameState, t: TrainState) {
   }
 
   if (isTerminus && !arrivedFromDepot) {
-    // 终点没有存车线，不在站台换端。清客后统一进入本端车库，对向由车库再发出。
+    const cycleDir: DepotId = i === 0 ? 0 : 1
+    if (!t.fault && s.clock < s.endAt && (t.plannedCycle && t.shortTurnCycleTarget == null ||
+      t.shortTurnCycleTarget != null && shortTurnCycleActive(s, cycleDir, s.clock))) {
+      t.lastAlight = t.pax
+      beginTurnback(s, t, i, true)
+      addLog(s, `${t.num}号列车在${s.line!.stations[i].name}清客换端，准备接续运行`, 'info')
+      return
+    }
+    t.shortTurnCycleTarget = null
+    // 未纳入循环计划的列车或故障车清客后进入本端车库。
     t.lastAlight = t.pax
     t.pax = 0
     t.toDepot = true
@@ -788,13 +797,30 @@ function scheduleNextDepotDispatch(s: GameState, depotId: DepotId, lastDispatchR
   return nextReal
 }
 
-function launchFromDepot(s: GameState, depotId: DepotId): boolean {
+function launchFromDepot(s: GameState, depotId: DepotId, manual = false): boolean {
   if (!depotDepartureClear(s, depotId)) return false
   const depot = s.depots[depotId]
   const vehicleIdx = depot.ready.findIndex((vehicle) => (vehicle.readyAt ?? 0) <= s.time)
   if (vehicleIdx < 0) return false
+  const full = depot.plannedFullRemaining
+  const short = depot.plannedShortRemaining
+  const planned = full !== undefined && short !== undefined && full + short > 0
+  if (full !== undefined && short !== undefined && !planned && !manual) return false
+  let target: number | null
+  if (planned && short === 0) {
+    target = null
+    depot.nextDepartureShortTurn = true
+  } else {
+    if (planned && full === 0) depot.nextDepartureShortTurn = true
+    target = scheduledTurnbackForDeparture(s, depotId)
+    if (planned && full === 0 && target === null) return false
+  }
   const [vehicle] = depot.ready.splice(vehicleIdx, 1)
-  spawnDir(s, depotId, vehicle.num, scheduledTurnbackForDeparture(s, depotId))
+  spawnDir(s, depotId, vehicle.num, target, planned)
+  if (planned) {
+    if (target === null) depot.plannedFullRemaining!--
+    else depot.plannedShortRemaining!--
+  }
   depot.lastDispatchAt = s.time
   scheduleNextDepotDispatch(s, depotId, s.time)
   syncFleet(s)
@@ -815,7 +841,15 @@ function stepAutoDispatch(s: GameState) {
   for (const depotId of [0, 1] as DepotId[]) {
     const depot = s.depots[depotId]
     const h = depotServiceHeadwayMin(s, depotId)
+    const planComplete = depot.plannedFullRemaining !== undefined && depot.plannedShortRemaining !== undefined &&
+      depot.plannedFullRemaining + depot.plannedShortRemaining <= 0
     if (s.clock >= s.endAt && !s.lastDepartureSent[depotId]) {
+      if (depot.plannedFullRemaining !== undefined && depot.plannedShortRemaining !== undefined) {
+        s.lastDepartureSent[depotId] = true
+        s.nextDep[depotId] = 0
+        depot.nextDispatchAt = 0
+        continue
+      }
       if (launchFromDepot(s, depotId)) {
         s.lastDepartureSent[depotId] = true
         s.nextDep[depotId] = 0
@@ -828,6 +862,11 @@ function stepAutoDispatch(s: GameState) {
       continue
     }
     if (s.clock >= s.endAt) continue
+    if (planComplete && s.dispatchQueue[depotId] === 0) {
+      s.nextDep[depotId] = 0
+      depot.nextDispatchAt = 0
+      continue
+    }
     depot.lastDispatchAt ??= s.nextDep[depotId] > 0
       ? s.nextDep[depotId] - h * 60 / TIME_SCALE : s.time
     const due = depot.nextDispatchAt > 0
@@ -836,7 +875,7 @@ function stepAutoDispatch(s: GameState) {
     s.nextDep[depotId] = due
     depot.nextDispatchAt = due
     if (s.dispatchQueue[depotId] === 0 && (s.time + 1e-6 < due || depotHasPendingOriginTrain(s, depotId))) continue
-    if (launchFromDepot(s, depotId)) {
+    if (launchFromDepot(s, depotId, s.dispatchQueue[depotId] > 0)) {
       if (s.dispatchQueue[depotId] > 0) s.dispatchQueue[depotId]--
     }
   }
@@ -878,7 +917,7 @@ export function retireAtTerminal(s: GameState, train: TrainState) {
   cancelSignalRequests(s, train.id)
 }
 
-function spawnDir(s: GameState, depotId: DepotId, num: number, scheduledTurnbackAt: number | null) {
+function spawnDir(s: GameState, depotId: DepotId, num: number, scheduledTurnbackAt: number | null, plannedCycle = false) {
   const geo = s.geo!
   const d: Dir = depotId === 0 ? 0 : 1
   const startIdx = s.depots[depotId].stationIdx
@@ -931,6 +970,7 @@ function spawnDir(s: GameState, depotId: DepotId, num: number, scheduledTurnback
     turnbackReadyAt: 0,
     destinationIdx: scheduledTurnbackAt ?? (d === 0 ? s.line!.stations.length - 1 : 0),
     scheduledShortTurn: scheduledTurnbackAt !== null,
+    plannedCycle,
     servicePlan: null,
   }
   planDepotTrain(s, t)
@@ -1150,6 +1190,11 @@ export function stepSimulation(s: GameState, dt: number) {
     stepDepots(s)
     stepDemand(s, step)
     syncSignalSystem(s)
+    for (const train of s.trains) {
+      if (train.turnbackPhase !== 'terminal' || train.shortTurnCycleTarget == null) continue
+      const depotId: DepotId = train.stopIdx === 0 ? 0 : 1
+      if (!shortTurnCycleActive(s, depotId, s.clock) && !train.emergencyStop) retireAtTerminal(s, train)
+    }
     stepTurnbacks(s, (text, kind) => addLog(s, text, kind), (train) => recordStationArrival(s, train, train.stopIdx))
     syncSignalSystem(s)
     const operations = trainOperations(s)
@@ -1401,6 +1446,7 @@ export function applyAction(s: GameState, a: Action): GameState {
       t.turnbackAt = a.stationIdx
       t.destinationIdx = a.stationIdx
       t.scheduledShortTurn = false
+      t.shortTurnCycleTarget = null
       facility.controlMode = 'manual'
       if (t.servicePlan) {
         const started = t.servicePlan.started
@@ -1491,7 +1537,7 @@ export function applyAction(s: GameState, a: Action): GameState {
         s.nextDep[0] = s.time
         s.depots[0].nextDispatchAt = s.time
         addLog(s, '沈杜公路车库发车暂缓：前方区间有车', 'warn')
-      } else if (launchFromDepot(s, 0)) {
+      } else if (launchFromDepot(s, 0, true)) {
         addLog(s, `沈杜公路车库加开列车（待命 ${s.fleet.spare} 列）`, 'ok')
       } else {
         addLog(s, '沈杜公路车库暂无可加开车辆', 'warn')
@@ -1511,7 +1557,7 @@ export function applyAction(s: GameState, a: Action): GameState {
         addLog(s, `${name}车库发车暂缓，待出库进路开放后自动发出`, 'warn')
         return s
       }
-      if (launchFromDepot(s, a.depotId)) addLog(s, `${name}车库手动发车（待命 ${s.fleet.spare} 列）`, 'ok')
+      if (launchFromDepot(s, a.depotId, true)) addLog(s, `${name}车库手动发车（待命 ${s.fleet.spare} 列）`, 'ok')
       else addLog(s, `${name}车库暂无可加开车辆`, 'warn')
       return s
     }
@@ -1584,7 +1630,7 @@ export function applyAction(s: GameState, a: Action): GameState {
       }
       addLog(
         s,
-        `线路策略切换为${a.strategy === 'default' ? '默认（按时刻表）' : a.strategy === 'offpeak' ? '平峰' : a.strategy === 'peak' ? '高峰' : '不间断'}，目标间隔${effectiveHeadwayMin(s).toFixed(1)}分钟`,
+        `线路策略切换为${a.strategy === 'default' ? '默认' : a.strategy === 'offpeak' ? '平峰' : a.strategy === 'peak' ? '高峰' : '不间断'}，两端目标间隔${depotServiceHeadwayMin(s, 0).toFixed(1)} / ${depotServiceHeadwayMin(s, 1).toFixed(1)}分钟`,
         'info',
       )
       return s

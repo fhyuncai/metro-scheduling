@@ -264,6 +264,7 @@ export function cancelTurnbackPlan(s: GameState, train: TrainState): boolean {
   train.turnbackReadyAt = 0
   train.destinationIdx = terminalDestination(s, train.dir)
   train.scheduledShortTurn = false
+  train.shortTurnCycleTarget = null
   if (train.state === 'turnback') {
     train.state = 'dwell'
     train.dwellT = BASE_DWELL
@@ -323,7 +324,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
         facility.route !== null
       )
       const waitedGame = (s.time - train.turnbackReadyAt) * TIME_SCALE
-      const giveUpSiding = sidingBusy && waitedGame >= SIDING_PLATFORM_WAIT_SECONDS
+      const giveUpSiding = !train.plannedCycle && sidingBusy && waitedGame >= SIDING_PLATFORM_WAIT_SECONDS
       if (facility && facility.controlMode === 'auto' && giveUpSiding) {
         if (continuePastTurnback(s, train)) {
           log(`${train.num}号列车在${s.line!.stations[train.stopIdx].name}改为继续开往终点，存放线仍被占用`, 'info')
@@ -351,6 +352,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
       facility.route = null
       facility.sidingBlock.reservedBy = null
       facility.sidingBlock.occupiedBy = train.id
+      train.shortTurnCycleTarget = train.scheduledShortTurn ? facility.stationIdx : null
       train.dir = train.dir === 0 ? 1 : 0
       clearTrainSpecialControls(train)
       train.destinationIdx = terminalDestination(s, train.dir)
