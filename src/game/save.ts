@@ -172,9 +172,28 @@ export function loadGame(): GameState | null {
         const short = assigned.filter((train) => train.scheduledShortTurn || train.shortTurnCycleTarget != null).length
         depot.plannedFullRemaining = Math.max(0, plan.full[depot.id] - (assigned.length - short))
         depot.plannedShortRemaining = Math.max(0, plan.short[depot.id] - short)
+        depot.plannedFullTarget = plan.full[depot.id]
+        depot.plannedShortTarget = plan.short[depot.id]
       }
     }
     for (const depot of s.depots) depot.plannedShortNewRemaining ??= depot.plannedShortRemaining ?? 0
+    // 从旧版固定配车计划迁移时，只补新旧预计算配额的差额，之后仍不按在线车数追车。
+    if (s.depots.some((depot) => depot.plannedFullTarget === undefined || depot.plannedShortTarget === undefined)) {
+      const old = plannedFleetRequirements(s, true)
+      const plan = plannedFleetRequirements(s)
+      for (const depot of s.depots) {
+        if (depot.plannedFullTarget === undefined) {
+          depot.plannedFullRemaining = (depot.plannedFullRemaining ?? 0) + Math.max(0, plan.full[depot.id] - old.full[depot.id])
+          depot.plannedFullTarget = Math.max(plan.full[depot.id], old.full[depot.id])
+        }
+        if (depot.plannedShortTarget === undefined) {
+          const extra = Math.max(0, plan.short[depot.id] - old.short[depot.id])
+          depot.plannedShortNewRemaining = (depot.plannedShortNewRemaining ?? 0) + extra
+          if (peakWindowAt(s.cfg!.scenarioId, s.clock)) depot.plannedShortRemaining = (depot.plannedShortRemaining ?? 0) + extra
+          depot.plannedShortTarget = Math.max(plan.short[depot.id], old.short[depot.id])
+        }
+      }
+    }
     if (!Array.isArray(s.dirCruise) || s.dirCruise.length !== 2) s.dirCruise = [null, null]
     s.events = s.events.filter((event) => EVENT_DEFS.some((def) => def.id === event.defId))
     s.slowZones = s.slowZones.filter((zone) => !zone.reason.startsWith('台风'))

@@ -41,9 +41,10 @@ import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts, shortTurnBounds } from '../src/game/infrastructure'
 import { canOperateTurnbackRoute, turnbackFacility, turnbackProtectsEntry, turnbackTrainVisibleOnTrack, turnbackWaitingReason } from '../src/game/turnbacks'
-import { assignServicePlan, depotServiceHeadwayMin, directionCruise, fullRoundTripSeconds, plannedArrivalAt, plannedFleetRequirements, previewDepotDispatch, previewNextDepotDispatch, sectionHeadwayMin, shortTurnCycleActive, stationUpcomingTrains, turnbackSidingFreeAt } from '../src/game/servicePlan'
+import { assignServicePlan, depotServiceHeadwayMin, directionCruise, plannedArrivalAt, plannedFleetRequirements, previewDepotDispatch, previewNextDepotDispatch, sectionHeadwayMin, shortTurnCycleActive, stationUpcomingTrains, turnbackSidingFreeAt } from '../src/game/servicePlan'
 import { atCurrentStation } from '../src/game/train'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
+import { loadGame, saveGame } from '../src/game/save'
 
 function advanceClockTo(s: GameState, time: number) {
   s.clock += (time - s.time) * TIME_SCALE
@@ -860,7 +861,8 @@ function shortTurnPeakWindowsFollowTimetable(): boolean {
         if (train.plannedCycle) deployed.add(train.num)
         if (deployed.size > fleetLimit) return false
         if (!train.scheduledShortTurn) continue
-        const window = peakWindowAt('weekday', s.clock)
+        // 一次仿真步可能跨过高峰边界，应按实际出库时刻判断。
+        const window = peakWindowAt('weekday', train.departAt)
         if (!window) return false
         counts[window.start < 12 * 3600 ? 0 : 1][train.originDepot]++
       }
@@ -2286,12 +2288,10 @@ function sectionalPlansSurvivePeakChanges(): boolean {
   // 高峰采用平峰运行图：折返点以内 3.5 分钟、以外 7 分钟。
   if (sectionHeadwayMin(s, target, 0) !== 3.5 || sectionHeadwayMin(s, stationIdx, 0) !== 7 || depotServiceHeadwayMin(s, 1) !== 3.5) return false
   s.depots.forEach((depot) => { depot.dispatchStrategy = 'continuous' })
-  const fullMin = fullRoundTripSeconds(s) / s.fleet.max / 60
   const inner = sectionHeadwayMin(s, target, 0)
   const outer = sectionHeadwayMin(s, stationIdx, 0)
   const returnInner = sectionHeadwayMin(s, target, 1)
-  if (!(inner + 0.05 < fullMin && outer > fullMin && Math.abs(outer - inner * 2) < 0.05)) return false
-  if (!(returnInner + 0.05 < fullMin)) return false
+  if (inner !== 1 || outer !== 2 || returnInner !== 1) return false
   train.destinationIdx = s.stations.length - 1
   train.turnbackAt = null
   assignServicePlan(s, train, 0, 8.5 * 3600, 'full')
@@ -2619,6 +2619,124 @@ function directionCruiseDefaultsAndChangesSpeed(): boolean {
   return train.speed > slowed
 }
 
+function line18PeakFleetAndManualStrategies(): boolean {
+  const random = Math.random
+  let seed = 42
+  Math.random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)
+  try {
+    const s = initGame({ lineId: '18', scenarioId: 'peak' })
+    s.eventCooldownUntil = Infinity
+    const plan = plannedFleetRequirements(s)
+    const fullVehicles = new Set(s.trains.filter((train) => train.plannedCycle).map((train) => train.num))
+    for (const depot of s.depots) for (const vehicle of depot.ready) if (vehicle.plannedCycle) fullVehicles.add(vehicle.num)
+    const seen = new Set(s.trains.map((train) => train.id))
+    const shorts: number[][] = [[], []]
+    const arrivals: number[][] = [[], []]
+    const stationVisits = new Set<string>()
+    while (s.clock < 9.25 * 3600) {
+      stepSimulation(s, 1)
+      for (const train of s.trains) {
+        if (!seen.has(train.id)) {
+          seen.add(train.id)
+          if (train.scheduledShortTurn) {
+            if (fullVehicles.has(train.num)) return false
+            shorts[train.originDepot].push(s.clock)
+          } else if (s.clock < 6.5 * 3600 && train.plannedCycle) fullVehicles.add(train.num)
+        }
+        if (s.clock < 7.5 * 3600 || s.clock >= 9 * 3600 || train.state !== 'dwell' || train.stopIdx !== 15 || train.depotMovement !== null) continue
+        const key = `${train.id}:${train.servicePlan?.trip}`
+        if (!stationVisits.has(key)) {
+          stationVisits.add(key)
+          arrivals[train.dir].push(s.clock)
+        }
+      }
+      if (s.clock >= 8 * 3600 && s.clock < 9 * 3600 &&
+        s.depots.some((depot) => (s.time - depot.nextDispatchAt) * TIME_SCALE > 300)) return false
+    }
+    if (shorts.some((times, dir) => times.length !== plan.short[dir] || times.some((at, i) =>
+      i > 0 && (at - times[i - 1] < 6.5 * 60 || at - times[i - 1] > 9 * 60)))) return false
+    if (arrivals.some((times) => times.length < 15 || times.some((at, i) => i > 0 && at - times[i - 1] > 6.5 * 60))) return false
+
+    for (const [strategy, expected] of [['peak', 3], ['continuous', 2], ['offpeak', 7]] as const) {
+      applyAction(s, { type: 'setHeadwayStrategy', strategy })
+      const departures: number[][] = [[], []]
+      const until = s.clock + (strategy === 'offpeak' ? 40 : 20) * 60
+      while (s.clock < until) {
+        stepSimulation(s, 1)
+        for (const train of s.trains) if (!seen.has(train.id)) {
+          seen.add(train.id)
+          departures[train.originDepot].push(s.clock)
+        }
+      }
+      if (departures.some((times) => times.slice(1).filter((at, i) =>
+        Math.abs(at - times[i] - expected * 60) <= 12).length < 2)) return false
+    }
+    applyAction(s, { type: 'setHeadwayStrategy', strategy: 'peak' })
+    applyAction(s, { type: 'setHeadwayStrategy', strategy: 'continuous' })
+    const targets = s.depots.map((depot) => depot.plannedFullTarget)
+    const remaining = s.depots.map((depot) => depot.plannedFullRemaining)
+    applyAction(s, { type: 'setHeadwayStrategy', strategy: 'offpeak' })
+    applyAction(s, { type: 'setHeadwayStrategy', strategy: 'continuous' })
+    if (s.depots.some((depot, i) => depot.plannedFullRemaining !== remaining[i])) return false
+    if (!s.depots.every((depot, i) => depot.plannedFullTarget === targets[i])) return false
+    applyAction(s, { type: 'setDepotHeadwayStrategy', depotId: 0, strategy: 'offpeak' })
+    return depotServiceHeadwayMin(s, 0) === 7 && depotServiceHeadwayMin(s, 1) === 2
+  } finally {
+    Math.random = random
+  }
+}
+
+function oldFleetPlanSaveMigratesOnce(): boolean {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const values = new Map<string, string>()
+  const storage: Storage = {
+    get length() { return values.size },
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    key: (index) => [...values.keys()][index] ?? null,
+    removeItem: (key) => { values.delete(key) },
+    setItem: (key, value) => { values.set(key, value) },
+  }
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage })
+  try {
+    const s = initGame({ lineId: '18', scenarioId: 'peak' })
+    const old = plannedFleetRequirements(s, true)
+    const plan = plannedFleetRequirements(s)
+    for (const depot of s.depots) {
+      depot.plannedFullRemaining = 0
+      delete depot.plannedFullTarget
+      delete depot.plannedShortTarget
+    }
+    if (!saveGame(s)) return false
+    const restored = loadGame()
+    if (!restored || restored.depots.some((depot) => depot.plannedFullRemaining !== plan.full[depot.id] - old.full[depot.id] ||
+      depot.plannedFullTarget !== plan.full[depot.id])) return false
+    if (!saveGame(restored)) return false
+    const again = loadGame()
+    return !!again && again.depots.every((depot) => depot.plannedFullRemaining === plan.full[depot.id] - old.full[depot.id])
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+}
+
+function manualPeakTargetsRemainDistinctAfterShortFleet(): boolean {
+  const s = initGame({ lineId: '18', scenarioId: 'peak' })
+  s.clock = 8 * 3600
+  for (const [strategy, expected] of [['peak', 3], ['continuous', 2], ['offpeak', 7]] as const) {
+    applyAction(s, { type: 'setHeadwayStrategy', strategy })
+    for (const depot of s.depots) {
+      depot.shortTurnWindowStart = 6.5 * 3600
+      depot.plannedShortRemaining = 0
+    }
+    if (s.depots.some((depot) => depotServiceHeadwayMin(s, depot.id) !== expected)) return false
+  }
+  return true
+}
+
+check(oldFleetPlanSaveMigratesOnce(), '旧存档的固定配车计划只迁移一次，保留并补齐新的全程车预算')
+check(manualPeakTargetsRemainDistinctAfterShortFleet(), '区间车投放完成后，手动高峰、不间断和平峰仍分别使用3、2、7分钟目标间隔')
+check(line18PeakFleetAndManualStrategies(), '18号线双端区间车按预计算车底衔接，9点前后保持车库发车，手动策略改变实际间隔')
 check(directionCruiseDefaultsAndChangesSpeed(), '上行或下行运行速度默认等于线路设计速度，改低后列车减速，恢复默认后重新加速')
 check(heldBetweenStationsReturnsCleanlyAtClosing(), '区间故障或扣停列车在收班下线时应继续向前清客回库，不得在区间原地停靠锁死后车')
 check(manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(), '手动紧急停车应以最大减速度制动并降低乘客体验，完全停稳后才可解除')

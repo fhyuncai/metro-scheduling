@@ -69,6 +69,7 @@ import {
   turnbackFacility,
 } from './turnbacks'
 import {
+  alignShortTurnDispatchClock,
   assignServicePlan,
   computeNextDepotDispatchClock,
   depotHasPendingOriginTrain,
@@ -780,16 +781,39 @@ function scheduledTurnbackForDeparture(s: GameState, depotId: DepotId): number |
 function scheduleNextDepotDispatch(s: GameState, depotId: DepotId, lastDispatchReal: number): number {
   const lastClock = s.clock + (lastDispatchReal - s.time) * TIME_SCALE
   const pair = shortTurnDirAndTarget(s)
-  const nextClock = computeNextDepotDispatchClock(
+  const nominalClock = computeNextDepotDispatchClock(
     s,
     depotId,
     lastClock,
     pair ? s.depots[pair.dir].shortReturnSlots : undefined,
   )
+  const depot = s.depots[depotId]
+  const nextClock = alignShortTurnDispatchClock(s, depotId, lastClock, nominalClock,
+    !!depot.lastDispatchWasShort, (depot.plannedShortRemaining ?? 0) > 0)
   const nextReal = s.time + (nextClock - s.clock) / TIME_SCALE
   s.nextDep[depotId] = nextReal
   s.depots[depotId].nextDispatchAt = nextReal
   return nextReal
+}
+
+// 手动修改间隔时按新周转计划调整尚未投放的预算，不根据在线车辆数追车。
+function updateFleetPlanForStrategy(s: GameState, previous: ReturnType<typeof plannedFleetRequirements>) {
+  const next = plannedFleetRequirements(s)
+  for (const depot of s.depots) {
+    const oldFull = depot.plannedFullTarget ?? previous.full[depot.id]
+    const oldShort = depot.plannedShortTarget ?? previous.short[depot.id]
+    const fullIssued = Math.max(0, oldFull - (depot.plannedFullRemaining ?? 0))
+    const shortIssued = Math.max(0, oldShort - (depot.plannedShortNewRemaining ?? 0))
+    const fullTarget = Math.max(fullIssued, next.full[depot.id])
+    const shortTarget = Math.max(shortIssued, next.short[depot.id])
+    if (depot.plannedFullRemaining !== undefined) depot.plannedFullRemaining = fullTarget - fullIssued
+    if (depot.plannedShortNewRemaining !== undefined) depot.plannedShortNewRemaining = shortTarget - shortIssued
+    if (depot.plannedShortRemaining !== undefined && peakWindowAt(s.cfg!.scenarioId, s.clock)) {
+      depot.plannedShortRemaining = Math.max(0, depot.plannedShortRemaining + shortTarget - oldShort)
+    }
+    depot.plannedFullTarget = fullTarget
+    depot.plannedShortTarget = shortTarget
+  }
 }
 
 function launchFromDepot(s: GameState, depotId: DepotId, manual = false): boolean {
@@ -815,6 +839,7 @@ function launchFromDepot(s: GameState, depotId: DepotId, manual = false): boolea
   if (target !== null && (short ?? 0) > 0) depot.plannedShortRemaining!--
   if (!existing && target !== null && depot.plannedShortNewRemaining !== undefined && shortNew > 0) depot.plannedShortNewRemaining--
   depot.lastDispatchAt = s.time
+  depot.lastDispatchWasShort = target !== null
   scheduleNextDepotDispatch(s, depotId, s.time)
   syncFleet(s)
   return true
@@ -1609,9 +1634,11 @@ export function applyAction(s: GameState, a: Action): GameState {
       addLog(s, `${dirName}运行速度${useDefault ? '恢复默认' : '设为'} ${kmh} km/h`, 'info')
       return s
     }
-    case 'setHeadwayStrategy':
+    case 'setHeadwayStrategy': {
+      const previous = plannedFleetRequirements(s)
       s.headwayStrategy = a.strategy
       s.depots.forEach((depot) => { depot.dispatchStrategy = a.strategy })
+      updateFleetPlanForStrategy(s, previous)
       if (s.clock < s.endAt) {
         for (const depot of s.depots) {
           depot.lastDispatchAt ??= s.time
@@ -1624,9 +1651,12 @@ export function applyAction(s: GameState, a: Action): GameState {
         'info',
       )
       return s
+    }
     case 'setDepotHeadwayStrategy': {
       const depot = s.depots[a.depotId]
+      const previous = plannedFleetRequirements(s)
       depot.dispatchStrategy = a.strategy
+      updateFleetPlanForStrategy(s, previous)
       if (s.clock < s.endAt) {
         for (const item of s.depots) {
           if (item.id === a.depotId || item.lastDispatchAt !== undefined) {

@@ -220,21 +220,25 @@ export function nextShortTurnTarget(s: GameState, train: TrainState, stationIdx:
 }
 
 // 根据理论运行、停站和两端换端时间预先核算固定车底，不查询运行中的列车。
-export function plannedFleetRequirements(s: GameState): { full: [number, number]; short: [number, number] } {
+export function plannedFleetRequirements(s: GameState, legacy = false): { full: [number, number]; short: [number, number] } {
   const pair = shortTurnDirAndTarget(s)
-  const headway = (pair || s.line!.loop ? OFFPEAK_REF_HEADWAY_MIN : 3) * 60
+  const headways = ([0, 1] as DepotId[]).map((dir) => {
+    const strategy = s.depots[dir].dispatchStrategy ?? s.headwayStrategy
+    return (legacy || strategy === 'default' ? (pair || s.line!.loop ? OFFPEAK_REF_HEADWAY_MIN : 3)
+      : strategyHeadwayMin(strategy, OFFPEAK_REF_HEADWAY_MIN)) * 60
+  })
   if (s.line!.loop) {
     let cycle = 0
     for (let i = 0; i < s.stations.length; i++) {
       const next = (i + 1) % s.stations.length
       cycle += plannedRunSeconds(s, sectionRunDistance(s, i, next, 0)) + stationDwellSeconds(s, next)
     }
-    const perDir = Math.max(1, Math.ceil(cycle / headway))
-    return { full: [perDir, perDir], short: [0, 0] }
+    return { full: [Math.max(1, Math.ceil(cycle / headways[0])), Math.max(1, Math.ceil(cycle / headways[1]))], short: [0, 0] }
   }
-  const fullCycle = fullRoundTripSeconds(s)
-  const fullTotal = Math.ceil(fullCycle / headway)
-  const full0 = Math.max(1, Math.min(fullTotal - 1, Math.round(fullTotal * terminalLegSeconds(s, 0) / fullCycle)))
+  // 预留较长整备时间，避免少量长整备把本来可按图运行的车库卡住。
+  const fullWork = ([0, 1] as Dir[]).map((dir) => (terminalLegSeconds(s, dir) + (legacy ? 0 : 15 * 60)) / headways[dir])
+  const fullTotal = Math.ceil(fullWork[0] + fullWork[1])
+  const full0 = Math.max(1, Math.min(fullTotal - 1, Math.round(fullTotal * fullWork[0] / (fullWork[0] + fullWork[1]))))
   const full: [number, number] = [full0, fullTotal - full0]
   const short: [number, number] = [0, 0]
   if (pair) {
@@ -242,13 +246,14 @@ export function plannedFleetRequirements(s: GameState): { full: [number, number]
     if (bounds) {
       const cycle = predictStationArrival(s, bounds[0], 0, 0, bounds[1]) + predictStationArrival(s, bounds[1], 1, 0, bounds[0]) +
         2 * (SIDING_RELEASE_AFTER_ARRIVAL + BASE_DWELL)
+      const headway = Math.min(...headways)
       const total = Math.max(2, Math.ceil((cycle - 3) / headway))
       short[0] = Math.ceil(total / 2)
       short[1] = Math.floor(total / 2)
     } else {
       for (const dir of [0, 1] as Dir[]) {
         const target = defaultPeakTurnbackStation(s.line!, dir)!
-        short[dir] = Math.max(1, Math.ceil((shortTurnCycleSeconds(s, dir, target) - 3) / headway))
+        short[dir] = Math.max(1, Math.ceil((shortTurnCycleSeconds(s, dir, target) - 3) / headways[dir]))
       }
     }
   }
@@ -274,8 +279,9 @@ function shortTurnServiceFor(s: GameState, dir: Dir, shortClock: number, farCloc
   const innerFleetMin = (fullRoundTripSeconds(s) + shortTurnCycleSeconds(s, dir, target)) / 2 / fleet / 60
   const innerSidingMin = (SIDING_RELEASE_AFTER_ARRIVAL + 20) / 2 / 60
   // 默认运行图全天采用全程 7 分钟、区间 3.5 分钟。
-  const baseInner = strategy === 'default' ? OFFPEAK_REF_HEADWAY_MIN / 2 : headway
-  const innerMin = Math.max(baseInner, innerFleetMin, innerSidingMin)
+  const innerMin = strategy === 'default'
+    ? Math.max(OFFPEAK_REF_HEADWAY_MIN / 2, innerFleetMin, innerSidingMin)
+    : headway / 2
   const outerMin = innerMin * 2
   const farHeadway = headwayAtClock(s, other, farClock)
   const reverseMin = Math.max(farHeadway, outerMin)
@@ -359,6 +365,8 @@ export function computeNextDepotDispatchClock(
     }
   }
   const pair = shortTurnDirAndTarget(s)
+  // 双端均投放区间车，不能再用单端折返预测反复移动另一端的全程车。
+  if (shortTurnBounds(s.line!)) return target
   if (!pair || depotId !== pair.other || !shortReturnSlots?.length || target >= s.endAt) return target
   const shortStrategy = s.depots[pair.dir].dispatchStrategy ?? s.headwayStrategy
   const farStrategy = s.depots[pair.other].dispatchStrategy ?? s.headwayStrategy
@@ -390,6 +398,17 @@ export function computeNextDepotDispatchClock(
     return target + Math.min(forward, 0.45 * H)
   }
   return target + Math.max(-0.15 * H, Math.min(0.25 * H, err))
+}
+
+// 投放期间全程与区间交替；区间配齐后的第一班全程仍接在半个间隔之后。
+export function alignShortTurnDispatchClock(
+  s: GameState, depotId: DepotId, last: number, target: number,
+  lastShort: boolean, shortPending: boolean,
+): number {
+  const bounds = shortTurnBounds(s.line!)
+  const service = shortTurnServiceFor(s, depotId, last, last)
+  if (!bounds || !service || (!shortPending && !lastShort)) return target
+  return lastShort && !shortPending ? last + service.innerMin * 60 : target
 }
 
 // 运行图与开局回放使用正线仿真的制动曲线和到标条件，计入低速对标的时间。
@@ -542,14 +561,25 @@ export function previewDepotDispatch(s: GameState, depotId: DepotId, manual = fa
   if (vehicleIndex < 0 && shortPending && shortNew > 0) vehicleIndex = depot.ready.findIndex((vehicle) => ready(vehicle) && !vehicle.plannedCycle)
   if (vehicleIndex < 0 && (manual || full === undefined || short === undefined)) vehicleIndex = depot.ready.findIndex(ready)
   if (vehicleIndex < 0) return null
-  const existing = !!depot.ready[vehicleIndex].plannedCycle
-  const planned = existing || remaining
+  let existing = !!depot.ready[vehicleIndex].plannedCycle
+  // 两端各自按全程、区间交替填充同一张运行图，不能因全程车未回库而连续投放区间车。
+  if (!manual && !existing && full === 0 && shortPending && !depot.nextDepartureShortTurn) return null
+  let planned = existing || remaining
   if (!shortActive || (shortTurnBounds(s.line!) && !shortPending) || (!existing && (!shortPending || (shortNew === 0 && !manual)))) {
     return { vehicleIndex, target: null, planned, useScheduledTurnback: false, forceNextShort: false }
   }
   const forceNextShort = !existing && full === 0
   const { decision } = scheduledTurnbackDecision(s, depotId, undefined, forceNextShort)
   if (forceNextShort && decision.target === null) return null
+  // 首次投放优先使用预留的区间车底，不能把维持全程间隔的既有车底抽走。
+  if (decision.target !== null && shortNew > 0) {
+    const reserved = depot.ready.findIndex((vehicle) => ready(vehicle) && !vehicle.plannedCycle)
+    if (reserved >= 0) {
+      vehicleIndex = reserved
+      existing = false
+      planned = true
+    }
+  }
   return { vehicleIndex, target: decision.target, planned, useScheduledTurnback: true, forceNextShort }
 }
 

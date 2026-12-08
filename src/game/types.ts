@@ -330,6 +330,7 @@ export interface DepotState {
   ready: DepotVehicle[]
   repairs: DepotVehicle[]
   lastDispatchAt?: number
+  lastDispatchWasShort?: boolean
   lastServiceDepartureAt?: number
   nextDispatchAt: number
   peakShortTurnActive: boolean
@@ -338,6 +339,8 @@ export interface DepotState {
   plannedFullRemaining?: number
   plannedShortRemaining?: number
   plannedShortNewRemaining?: number
+  plannedFullTarget?: number
+  plannedShortTarget?: number
   shortTurnWindowStart?: number | null
 }
 

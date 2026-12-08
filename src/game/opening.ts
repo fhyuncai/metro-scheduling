@@ -17,6 +17,7 @@ import { headwayMin, peakWindowAt } from './scenarios'
 import {
   RETURN_DEPARTURE_AFTER_ENTER_SECONDS,
   SIDING_HOLD_SECONDS,
+  alignShortTurnDispatchClock,
   advanceShortTurnFlag,
   assignServicePlan,
   computeNextDepotDispatchClock,
@@ -85,6 +86,7 @@ interface DepotSim {
   lastService: number
   peakActive: boolean
   nextShort: boolean
+  lastShort: boolean
   token: number
   waitingVehicle: boolean
   fullRemaining: number
@@ -124,6 +126,7 @@ export function seedOpeningService(s: GameState) {
     lastService: -Infinity,
     peakActive: false,
     nextShort: false,
+    lastShort: false,
     token: 0,
     waitingVehicle: false,
     fullRemaining: 0,
@@ -207,10 +210,12 @@ export function seedOpeningService(s: GameState) {
   }
   const nextLeave = (last: number, depotId: DepotId) => {
     const window = peakWindowAt(scenario, last)
-    return shortPair && shortTurnBounds(s.line!) && window &&
+    const sim = sims[depotId]
+    const nominal = shortPair && shortTurnBounds(s.line!) && window &&
       sims[depotId].windowStart === window.start && sims[depotId].shortRemaining === 0
       ? last + gapMin(depotId, last) * 60
       : computeNextDepotDispatchClock(s, depotId, last, shortPair ? sims[shortPair.dir].shortReturnSlots : undefined)
+    return alignShortTurnDispatchClock(s, depotId, last, nominal, sim.lastShort, sim.shortRemaining > 0)
   }
   const bookShortTurn = (depotId: DepotId, at: number, earliest: number) => {
     const sim = sims[depotId]
@@ -375,7 +380,11 @@ export function seedOpeningService(s: GameState) {
       if (nextReady < Infinity) scheduleDepot(depotId, Math.max(at + 1e-3, nextReady))
       return
     }
-    const existing = !!pools[depotId][vehicleIdx].plannedCycle
+    let existing = !!pools[depotId][vehicleIdx].plannedCycle
+    if (!existing && sim.fullRemaining === 0 && shortPending && !sim.nextShort) {
+      sim.waitingVehicle = true
+      return
+    }
     const approach = plannedRunSeconds(s, depotApproachDistance(s, depotId))
     let booked: { originDepart: number; target: number | null }
     if (!shortActive || (shortTurnBounds(s.line!) && !shortPending) || (!existing && (!shortPending || sim.shortNewRemaining === 0))) {
@@ -389,6 +398,13 @@ export function seedOpeningService(s: GameState) {
       if (!existing && booked.target === null && sim.fullRemaining === 0) {
         scheduleDepot(depotId, nextLeave(at, depotId))
         return
+      }
+    }
+    if (booked.target !== null && sim.shortNewRemaining > 0) {
+      const reserved = pools[depotId].findIndex((vehicle) => !vehicle.plannedCycle && (vehicle.readyAt ?? -Infinity) <= at)
+      if (reserved >= 0) {
+        vehicleIdx = reserved
+        existing = false
       }
     }
     const [vehicle] = pools[depotId].splice(vehicleIdx, 1)
@@ -423,6 +439,7 @@ export function seedOpeningService(s: GameState) {
     duties.push(duty)
     arm(duty, duty.state)
     sims[depotId].lastDispatch = at
+    sims[depotId].lastShort = booked.target !== null
     scheduleDepot(depotId, nextLeave(at, depotId))
   }
   const onDuty = (duty: Duty, at: number) => {
@@ -704,6 +721,9 @@ export function seedOpeningService(s: GameState) {
     depot.plannedFullRemaining = sim.fullRemaining
     depot.plannedShortRemaining = sim.shortRemaining
     depot.plannedShortNewRemaining = sim.shortNewRemaining
+    depot.lastDispatchWasShort = sim.lastShort
+    depot.plannedFullTarget = fleetPlan.full[depot.id]
+    depot.plannedShortTarget = fleetPlan.short[depot.id]
     depot.shortTurnWindowStart = sim.windowStart
     depot.nextDispatchAt = gameToReal(sim.nextDispatch)
     s.nextDep[depot.id] = depot.nextDispatchAt
