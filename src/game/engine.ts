@@ -57,7 +57,7 @@ import {
 } from './signals'
 import { atCurrentStation, departNow, dispatchReleaseAtStation, stepTrain } from './train'
 import { stationStopPosition } from './geometry'
-import { defaultPeakTurnbackStation, sectionBlockCounts, shortTurnBounds } from './infrastructure'
+import { defaultPeakTurnbackStation, sectionBlockCounts } from './infrastructure'
 import { signalFailureAt, signalRepairComplete } from './signalFailure'
 import { cancelIncidentControl, initializeIncident, startIncidentWork, stepIncident } from './incidents'
 import {
@@ -77,7 +77,7 @@ import {
   planDepotTrain,
   plannedArrivalAt,
   plannedFleetRequirements,
-  scheduledShortTurns,
+  previewDepotDispatch,
   selectScheduledTurnback,
   shortTurnDirAndTarget,
 } from './servicePlan'
@@ -795,31 +795,22 @@ function scheduleNextDepotDispatch(s: GameState, depotId: DepotId, lastDispatchR
 function launchFromDepot(s: GameState, depotId: DepotId, manual = false): boolean {
   if (!depotDepartureClear(s, depotId)) return false
   const depot = s.depots[depotId]
+  const choice = previewDepotDispatch(s, depotId, manual)
+  if (!choice) return false
   const full = depot.plannedFullRemaining
   const short = depot.plannedShortRemaining
   const shortNew = depot.plannedShortNewRemaining ?? short ?? 0
-  const shortActive = scheduledShortTurns(s, depotId, depotServiceHeadwayMin(s, depotId), s.clock)
-  const shortPending = shortActive && (short ?? 0) > 0
-  const remaining = (full ?? 0) > 0 || (shortPending && shortNew > 0)
-  const ready = (vehicle: { readyAt?: number }) => (vehicle.readyAt ?? 0) <= s.time
-  let vehicleIdx = (full ?? 0) > 0 ? depot.ready.findIndex((vehicle) => ready(vehicle) && !vehicle.plannedCycle) : -1
-  if (vehicleIdx < 0) vehicleIdx = depot.ready.findIndex((vehicle) => ready(vehicle) && vehicle.plannedCycle)
-  if (vehicleIdx < 0 && shortPending && shortNew > 0) vehicleIdx = depot.ready.findIndex((vehicle) => ready(vehicle) && !vehicle.plannedCycle)
-  if (vehicleIdx < 0 && (manual || full === undefined || short === undefined)) vehicleIdx = depot.ready.findIndex(ready)
-  if (vehicleIdx < 0) return false
-  const existing = !!depot.ready[vehicleIdx].plannedCycle
-  const planned = existing || remaining
+  const existing = !!depot.ready[choice.vehicleIndex].plannedCycle
   let target: number | null
-  if (!shortActive || (shortTurnBounds(s.line!) && !shortPending) || (!existing && (!shortPending || (shortNew === 0 && !manual)))) {
+  if (!choice.useScheduledTurnback) {
     target = null
     depot.nextDepartureShortTurn = true
   } else {
-    if (!existing && full === 0) depot.nextDepartureShortTurn = true
+    if (choice.forceNextShort) depot.nextDepartureShortTurn = true
     target = scheduledTurnbackForDeparture(s, depotId)
-    if (!existing && full === 0 && target === null) return false
   }
-  const [vehicle] = depot.ready.splice(vehicleIdx, 1)
-  spawnDir(s, depotId, vehicle.num, target, planned)
+  const [vehicle] = depot.ready.splice(choice.vehicleIndex, 1)
+  spawnDir(s, depotId, vehicle.num, target, choice.planned)
   if (!existing && target === null && (full ?? 0) > 0) depot.plannedFullRemaining!--
   if (target !== null && (short ?? 0) > 0) depot.plannedShortRemaining!--
   if (!existing && target !== null && depot.plannedShortNewRemaining !== undefined && shortNew > 0) depot.plannedShortNewRemaining--

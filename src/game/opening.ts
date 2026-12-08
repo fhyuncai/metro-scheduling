@@ -16,7 +16,7 @@ import { defaultPeakTurnbackStation, shortTurnBounds } from './infrastructure'
 import { headwayMin, peakWindowAt } from './scenarios'
 import {
   RETURN_DEPARTURE_AFTER_ENTER_SECONDS,
-  SIDING_RELEASE_AFTER_ARRIVAL,
+  SIDING_HOLD_SECONDS,
   advanceShortTurnFlag,
   assignServicePlan,
   computeNextDepotDispatchClock,
@@ -136,7 +136,7 @@ export function seedOpeningService(s: GameState) {
     sim.shortRemaining = fleetPlan.short[depotId]
     sim.shortNewRemaining = fleetPlan.short[depotId]
   })
-  const sidingFree = new Map<number, number>()
+  const sidingReservations = new Map<number, { start: number; end: number }[]>()
   const duties: Duty[] = []
   let dutySerial = 0
   let launchSerial = 0
@@ -201,13 +201,13 @@ export function seedOpeningService(s: GameState) {
   const gapMin = (depotId: DepotId, at: number) => {
     const gap = depotServiceHeadwayMinAt(s, depotId, at)
     const window = peakWindowAt(scenario, at)
-    return shortPair && depotId === shortPair.dir && shortTurnBounds(s.line!) && window &&
+    return shortPair && shortTurnBounds(s.line!) && window &&
       sims[depotId].windowStart === window.start && sims[depotId].shortRemaining === 0
       ? gap * 2 : gap
   }
   const nextLeave = (last: number, depotId: DepotId) => {
     const window = peakWindowAt(scenario, last)
-    return shortPair && depotId === shortPair.dir && shortTurnBounds(s.line!) && window &&
+    return shortPair && shortTurnBounds(s.line!) && window &&
       sims[depotId].windowStart === window.start && sims[depotId].shortRemaining === 0
       ? last + gapMin(depotId, last) * 60
       : computeNextDepotDispatchClock(s, depotId, last, shortPair ? sims[shortPair.dir].shortReturnSlots : undefined)
@@ -221,6 +221,11 @@ export function seedOpeningService(s: GameState) {
     const arrival = target === null
       ? null
       : predictStationArrival(s, depotStation(depotId), depotId, originDepart, target)
+    let sidingFreeAt = arrival === null ? -Infinity : arrival + TURNBACK_CLEAR_SECONDS
+    for (const reserved of [...(target === null ? [] : sidingReservations.get(target) ?? [])].sort((a, b) => a.start - b.start)) {
+      if (sidingFreeAt + SIDING_HOLD_SECONDS <= reserved.start) break
+      if (sidingFreeAt < reserved.end) sidingFreeAt = reserved.end
+    }
     const decision = advanceShortTurnFlag({
       loop,
       clock: at,
@@ -230,13 +235,16 @@ export function seedOpeningService(s: GameState) {
       peakActive: sim.peakActive,
       nextShort: sim.nextShort,
       arrivalIfShort: arrival,
-      sidingFreeAt: target === null ? -Infinity : sidingFree.get(target) ?? -Infinity,
+      sidingFreeAt,
     })
     sim.peakActive = decision.peakActive
     sim.nextShort = decision.nextShort
     sim.lastOrigin = originDepart
     if (decision.target !== null && arrival !== null) {
-      sidingFree.set(decision.target, arrival + SIDING_RELEASE_AFTER_ARRIVAL)
+      const start = arrival + TURNBACK_CLEAR_SECONDS
+      const reservations = sidingReservations.get(decision.target) ?? []
+      reservations.push({ start, end: start + SIDING_HOLD_SECONDS })
+      sidingReservations.set(decision.target, reservations)
       const retAt = originDepart + turnbackTimingOffset(s, depotId, decision.target).shortOriginToTb
       sim.shortReturnSlots = (sim.shortReturnSlots ?? []).filter((slot) => slot >= at - 3600)
       sim.shortReturnSlots.push(retAt)
@@ -435,7 +443,7 @@ export function seedOpeningService(s: GameState) {
     }
     if (state.type === 'dwell') {
       if (duty.shortTurnCycleTarget != null && duty.scheduledShortTurn &&
-        !shortTurnContinuation(s, state.idx, at) && !duty.plan.started) {
+        !shortTurnContinuation(s, state.idx, at, duty.originDepot) && !duty.plan.started) {
         duty.shortTurnCycleTarget = null
         duty.scheduledShortTurn = false
         duty.turnbackAt = null
@@ -460,7 +468,7 @@ export function seedOpeningService(s: GameState) {
     if (state.type === 'tb-entering') {
       const platformDepart = at + RETURN_DEPARTURE_AFTER_ENTER_SECONDS
       const nextTarget = duty.scheduledShortTurn || duty.shortTurnCycleTarget != null
-        ? shortTurnContinuation(s, state.idx, at) : null
+        ? shortTurnContinuation(s, state.idx, at, duty.originDepot) : null
       duty.shortTurnCycleTarget = nextTarget === null ? null : duty.shortTurnCycleTarget ?? state.idx
       duty.dir = duty.dir === 0 ? 1 : 0
       duty.scheduledShortTurn = nextTarget !== null
@@ -486,7 +494,7 @@ export function seedOpeningService(s: GameState) {
       return
     }
     if (state.type === 'tb-exiting') {
-      if (duty.shortTurnCycleTarget != null && !shortTurnContinuation(s, state.idx, at)) {
+      if (duty.shortTurnCycleTarget != null && !shortTurnContinuation(s, state.idx, at, duty.originDepot)) {
         duty.shortTurnCycleTarget = null
         duty.scheduledShortTurn = false
         duty.destinationIdx = duty.dir === 0 ? n - 1 : 0

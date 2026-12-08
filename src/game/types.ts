@@ -315,6 +315,14 @@ export interface DepotVehicle {
   plannedCycle?: boolean
 }
 
+export interface DepotDispatchPlan {
+  vehicleIndex: number
+  target: number | null
+  planned: boolean
+  useScheduledTurnback: boolean
+  forceNextShort: boolean
+}
+
 export interface DepotState {
   id: DepotId
   stationIdx: number

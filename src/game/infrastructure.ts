@@ -71,13 +71,9 @@ export function shortTurnBounds(line: LineDef): [number, number] | null {
   return !line.loop && stations.length >= 2 ? [stations[0], stations[stations.length - 1]] : null
 }
 
-// 只有一个折返站时，区间车从距离较远的车库开至该站，再返回车库。
+// 双折返站时，两端车库分别开到对侧折返站；单折返站时两端均可开至该站。
 export function defaultPeakTurnbackStation(line: LineDef, dir: 0 | 1): number | null {
-  const stationIdx = turnbackStationIndexes(line).at(-1)
-  if (stationIdx === undefined) return null
-  if (shortTurnBounds(line)) return dir === 0 ? stationIdx : null
-  const distanceFromStart = stationIdx
-  const distanceFromEnd = line.stations.length - 1 - stationIdx
-  const serviceDir: 0 | 1 = distanceFromEnd <= distanceFromStart ? 0 : 1
-  return dir === serviceDir ? stationIdx : null
+  const stations = turnbackStationIndexes(line)
+  if (line.loop || stations.length === 0) return null
+  return dir === 0 ? stations[stations.length - 1] : stations[0]
 }

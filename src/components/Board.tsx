@@ -26,7 +26,6 @@ import { fmtClock, fmtCountdown, toClock } from '../game/engine'
 import { atCurrentStation } from '../game/train'
 import { signalFailureAt, signalFailureStatus, signalRepairComplete } from '../game/signalFailure'
 import IncidentPanel from './IncidentPanel'
-import { effectiveDepotHeadwayMin } from '../game/scenarios'
 import {
   blockSignal,
   departureSignalAspect,
@@ -34,7 +33,7 @@ import {
   signalRestrictionReason,
 } from '../game/signals'
 import { stationStopPosition, trackSectionPixelSpan } from '../game/geometry'
-import { defaultPeakTurnbackStation, isTurnbackStation } from '../game/infrastructure'
+import { isTurnbackStation } from '../game/infrastructure'
 import {
   canOperateTurnbackRoute,
   turnbackFacility,
@@ -44,7 +43,7 @@ import {
   turnbackTrainVisibleOnTrack,
   turnbackWaitingReason,
 } from '../game/turnbacks'
-import { depotServiceHeadwayMin, DIR_CRUISE_KMH, directionCruise, plannedArrivalAt, scheduledShortTurns, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
+import { depotServiceHeadwayMin, DIR_CRUISE_KMH, directionCruise, plannedArrivalAt, previewNextDepotDispatch, sectionHeadwayMin, stationUpcomingTrains } from '../game/servicePlan'
 import { depotWaitingReason, trainWaitingReason } from '../game/operations'
 
 // 站点高度正好容纳一列车；这些值也用于信号闭锁的站台范围判定。
@@ -485,12 +484,10 @@ export default function Board({
 
   const depotNextServiceLabel = (depot: DepotState) => {
     const dir: Dir = depot.id === 0 ? 0 : 1
-    const target = defaultPeakTurnbackStation(s.line!, dir)
-    const shortTurn = target !== null &&
-      scheduledShortTurns(s, dir, effectiveDepotHeadwayMin(s, depot.id), s.clock) &&
-      depot.nextDepartureShortTurn
-    const destinationIdx = shortTurn ? target : dir === 0 ? n - 1 : 0
-    return `${shortTurn ? '小交路' : '全程'}至${s.line!.stations[destinationIdx].name}`
+    const plan = previewNextDepotDispatch(s, depot.id)
+    if (!plan) return '等待车辆或折返时隙'
+    const destinationIdx = plan.target ?? (dir === 0 ? n - 1 : 0)
+    return `预计${plan.target === null ? '全程' : '小交路'}至${s.line!.stations[destinationIdx].name}`
   }
 
   const crowdLevel = (w: number, hub: boolean) => {

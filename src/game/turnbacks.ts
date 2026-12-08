@@ -1,5 +1,5 @@
 import { BASE_DWELL, TIME_SCALE, TRAIN_LEN, TURNBACK_CHANGE_SECONDS, TURNBACK_CLEAR_SECONDS, TURNBACK_ROUTE_SECONDS } from './constants'
-import { stationStopPosition } from './geometry'
+import { entrySignalCrossDistance, stationStopPosition } from './geometry'
 import { turnbackStationIndexes } from './infrastructure'
 import { assignServicePlan, directionCruise, nextShortTurnTarget, planTurnbackDeparture, shortTurnCycleActive, shortTurnDirAndTarget } from './servicePlan'
 import type {
@@ -114,13 +114,14 @@ function signedFromStation(s: GameState, train: TrainState, stationIdx: number, 
   return distance
 }
 
-function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, ahead: boolean): number {
+function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, ahead: boolean, protectedEntry = false): number {
   const cruise = Math.max(1, directionCruise(s, dir))
   let nearest = Infinity
   for (const train of s.trains) {
     if (train.id === selfId || train.state === 'out' || train.dir !== dir || train.depotMovement !== null) continue
     if (train.state === 'turnback' && ['entering', 'stored', 'awaiting_out', 'exiting'].includes(train.turnbackPhase ?? '')) continue
     const signed = signedFromStation(s, train, stationIdx, dir)
+    if (!ahead && protectedEntry && signed < -entrySignalCrossDistance(s, stationIdx, dir)) continue
     if (ahead) {
       if (signed <= PASSED_PLATFORM_M) continue
       nearest = Math.min(nearest, signed / cruise)
@@ -133,8 +134,8 @@ function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, sel
 }
 
 // 下一列同向列车到达本站还要多少游戏秒。已经越过站台的车不计入。
-function nearestApproachSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string): number {
-  return sameDirectionGapSeconds(s, stationIdx, dir, selfId, false)
+function nearestApproachSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, protectedEntry = false): number {
+  return sameDirectionGapSeconds(s, stationIdx, dir, selfId, false, protectedEntry)
 }
 
 // 同向前车离开本站已经多久。刚越过站台、距离还很近的车由进站检查挡住。
@@ -198,7 +199,8 @@ export function canOperateTurnbackRoute(s: GameState, stationIdx: number): boole
     return facility.sidingBlock.occupiedBy === null &&
       facility.sidingBlock.reservedBy === null &&
       switchAreaClear(s, stationIdx, train.id) &&
-      nearestApproachSeconds(s, stationIdx, exitDir, train.id) >= ENTER_SIDING_CLEAR_SECONDS
+      receivingPlatformClear(s, stationIdx, exitDir, train.id) &&
+      nearestApproachSeconds(s, stationIdx, exitDir, train.id, turnbackProtectsEntry(s, stationIdx, exitDir)) >= ENTER_SIDING_CLEAR_SECONDS
   }
   if (train.turnbackPhase === 'awaiting_out') {
     if (s.clock < (train.servicePlan?.departureAt ?? s.clock) - 50) return false
@@ -206,7 +208,7 @@ export function canOperateTurnbackRoute(s: GameState, stationIdx: number): boole
     return facility.sidingBlock.occupiedBy === train.id &&
       switchAreaClear(s, stationIdx, train.id) &&
       receivingPlatformClear(s, stationIdx, train.dir, train.id) &&
-      nearestApproachSeconds(s, stationIdx, train.dir, train.id) >= gap.behind &&
+      nearestApproachSeconds(s, stationIdx, train.dir, train.id, true) >= gap.behind &&
       nearestAheadSeconds(s, stationIdx, train.dir, train.id) >= gap.ahead
   }
   return false
@@ -301,7 +303,7 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
     const finishing = train.turnbackPhase === 'stored' || train.turnbackPhase === 'awaiting_out' || train.turnbackPhase === 'exiting'
     const waitingAfterTurn = train.turnbackPhase === null && train.state === 'dwell' && train.servicePlan?.started === false
     if (pair && train.shortTurnCycleTarget != null && train.scheduledShortTurn && (finishing || waitingAfterTurn) &&
-      !shortTurnCycleActive(s, pair.dir, s.clock)) {
+      !shortTurnCycleActive(s, train.originDepot, s.clock)) {
       train.shortTurnCycleTarget = null
       train.scheduledShortTurn = false
       train.destinationIdx = terminalDestination(s, train.dir)
@@ -339,7 +341,13 @@ export function stepTurnbacks(s: GameState, log: (text: string, kind: 'info' | '
         facility.route !== null
       )
       const waitedGame = (s.time - train.turnbackReadyAt) * TIME_SCALE
-      const giveUpSiding = !train.plannedCycle && sidingBusy && waitedGame >= SIDING_PLATFORM_WAIT_SECONDS
+      const occupant = facility?.sidingBlock.occupiedBy
+        ? s.trains.find((other) => other.id === facility.sidingBlock.occupiedBy) : null
+      const conflictingPlatform = s.trains.some((other) => other.id !== train.id && other.dir !== train.dir &&
+        other.stopIdx === train.stopIdx && other.turnbackPhase === 'platform')
+      const blocksExit = !!occupant && occupant.dir === train.dir
+      const giveUpSiding = waitedGame >= SIDING_PLATFORM_WAIT_SECONDS &&
+        (conflictingPlatform || blocksExit || (!train.plannedCycle && sidingBusy))
       if (facility && facility.controlMode === 'auto' && giveUpSiding) {
         if (continuePastTurnback(s, train)) {
           log(`${train.num}号列车在${s.line!.stations[train.stopIdx].name}改为继续开往终点，存放线仍被占用`, 'info')
@@ -428,7 +436,9 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
     if (facility.sidingBlock.occupiedBy || facility.sidingBlock.reservedBy) return '等待存放线腾空'
     if (!switchAreaClear(s, facility.stationIdx, train.id)) return '等待道岔区列车出清'
     const exitDir: Dir = train.dir === 0 ? 1 : 0
-    if (nearestApproachSeconds(s, facility.stationIdx, exitDir, train.id) < ENTER_SIDING_CLEAR_SECONDS) {
+    if (!receivingPlatformClear(s, facility.stationIdx, exitDir, train.id)) return '等待对向站台腾空'
+    if (nearestApproachSeconds(s, facility.stationIdx, exitDir, train.id,
+      turnbackProtectsEntry(s, facility.stationIdx, exitDir)) < ENTER_SIDING_CLEAR_SECONDS) {
       return '等待对向列车通过后再办理进路'
     }
   } else if (train.turnbackPhase === 'awaiting_out') {
@@ -436,7 +446,7 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
     if (!switchAreaClear(s, facility.stationIdx, train.id)) return '等待道岔区列车出清'
     if (!receivingPlatformClear(s, facility.stationIdx, train.dir, train.id)) return '等待对向站台腾空'
     const gap = exitGapNeeds(s, train)
-    if (nearestApproachSeconds(s, facility.stationIdx, train.dir, train.id) < gap.behind) {
+    if (nearestApproachSeconds(s, facility.stationIdx, train.dir, train.id, true) < gap.behind) {
       return '等待正线留出间隔'
     }
     if (nearestAheadSeconds(s, facility.stationIdx, train.dir, train.id) < gap.ahead) {
@@ -446,12 +456,22 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
   return facility.controlMode === 'manual' ? '条件满足，等待人工办理进路' : '条件满足，将自动办理进路'
 }
 
+export function turnbackProtectsEntry(s: GameState, stationIdx: number, dir: Dir): boolean {
+  const facility = turnbackFacility(s, stationIdx)
+  if (!facility || facility.route) return false
+  const occupant = facility.sidingBlock.occupiedBy
+    ? s.trains.find((train) => train.id === facility.sidingBlock.occupiedBy) : null
+  if (occupant) return occupant.dir === dir
+  return s.trains.some((train) => train.stopIdx === stationIdx && train.turnbackPhase === 'platform' && train.dir !== dir)
+}
+
 export function turnbackLocksSignal(
   s: GameState,
   signalType: 'entry' | 'departure',
   stationIdx: number,
   dir: Dir,
 ): boolean {
+  if (signalType === 'entry' && turnbackProtectsEntry(s, stationIdx, dir)) return true
   return s.turnbacks.some((facility) => {
     if (!facility.route) return false
     if (stationIdx === facility.stationIdx) return true

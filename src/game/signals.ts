@@ -25,7 +25,7 @@ import type {
   TrainState,
 } from './types'
 import { signalFailureAt } from './signalFailure'
-import { turnbackLocksSignal } from './turnbacks'
+import { turnbackLocksSignal, turnbackProtectsEntry } from './turnbacks'
 
 const EPSILON = 0.01
 
@@ -498,13 +498,15 @@ export function entrySignalAspectForTrain(
 ): SignalAspect {
   const signal = entrySignal(s, stationIdx, dir)
   if (!signal) return 'green'
-  if (turnbackLocksSignal(s, 'entry', stationIdx, dir)) return 'red'
+  const protectsPlatform = turnbackProtectsEntry(s, stationIdx, dir)
+  if (turnbackLocksSignal(s, 'entry', stationIdx, dir) && !protectsPlatform) return 'red'
   const train = s.trains.find((candidate) => candidate.id === trainId)
   if (train) {
     // 信号已经位于车头后方时，不论它随后转红或退出超驰，都不再控制本列车。
     const distance = signedDistanceFromStation(s, train, stationIdx, dir)
     if (distance >= -entrySignalCrossDistance(s, stationIdx, dir) - EPSILON) return 'green'
   }
+  if (protectsPlatform) return 'red'
   if (signal.controlMode === 'open') return 'green'
   if (signal.controlMode === 'once') return !signal.onceFor || signal.onceFor === trainId ? 'green' : 'red'
   if (signal.controlMode === 'closed') return 'red'
