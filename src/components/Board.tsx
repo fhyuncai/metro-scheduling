@@ -70,7 +70,7 @@ const useLineColor = (l: string) => LINE_MAP.get(l)?.color ?? '#8fa1bd'
 
 function doorState(s: GameState, t: TrainState): 'open' | 'closed' {
   if (t.state === 'turnback' && turnbackDoorsOpen(s, t)) return 'open'
-  if (t.state === 'dwell' && t.dwellTotal > 0 && t.dwellT > t.dwellTotal * 0.35) return 'open'
+  if (t.state === 'dwell' && (t.doorsOpenWhileWaiting || (t.dwellTotal > 0 && t.dwellT > t.dwellTotal * 0.35))) return 'open'
   return 'closed'
 }
 

@@ -79,6 +79,7 @@ import {
   plannedArrivalAt,
   plannedFleetRequirements,
   previewDepotDispatch,
+  rebaseOriginServicePlan,
   selectScheduledTurnback,
   shortTurnDirAndTarget,
 } from './servicePlan'
@@ -325,6 +326,7 @@ function beginReturnToDepot(
   t.hold = 'none'
   t.heldUntil = 0
   t.servicePending = false
+  t.doorsOpenWhileWaiting = false
   if (t.fault && t.fault.vmax === 0) t.fault.vmax = 5
   t.toDepot = true
   t.returnDepot = returnDepotFor(t)
@@ -435,6 +437,7 @@ function arrive(s: GameState, t: TrainState) {
   t.boardingCredit = 0
   t.lastBoard = 0
   t.lastAlight = 0
+  t.doorsOpenWhileWaiting = false
   if (arrivedFromDepot) {
     t.depotMovement = null
   }
@@ -564,6 +567,10 @@ function arrive(s: GameState, t: TrainState) {
     t.state = 'dwell'
     t.dwellT = dwell
     t.dwellTotal = t.dwellT
+    if (arrivedFromDepot) {
+      rebaseOriginServicePlan(s, t, s.clock + dwell, dwell)
+      st.lastPlannedArrival[t.dir] = s.clock
+    }
     t.statusNote =
       t.fault?.kind === 'door'
         ? '车门故障处置'
@@ -604,6 +611,7 @@ function leaveStation(s: GameState, t: TrainState) {
   const plan = t.servicePlan
   const startingTrip = plan && t.stopIdx === plan.originIdx && !plan.started
   if (startingTrip) plan.started = true
+  t.doorsOpenWhileWaiting = false
   const depot = s.depots[t.dir]
   if (!t.toDepot && t.stopIdx === depot.stationIdx) {
     depot.lastServiceDepartureAt = s.time
@@ -731,10 +739,10 @@ function boardOpenTrain(s: GameState, stationIdx: number, dir: Dir, dt: number) 
       candidate.stopIdx === stationIdx &&
       candidate.dir === dir &&
       candidate.dwellTotal > 0 &&
-      candidate.dwellT > candidate.dwellTotal * 0.35,
+      (candidate.doorsOpenWhileWaiting || candidate.dwellT > candidate.dwellTotal * 0.35),
   )
   if (!train) return
-  const openSeconds = Math.min(dt * TIME_SCALE, train.dwellT - train.dwellTotal * 0.35)
+  const openSeconds = train.doorsOpenWhileWaiting ? dt * TIME_SCALE : Math.min(dt * TIME_SCALE, train.dwellT - train.dwellTotal * 0.35)
   boardPassengers(s, train, stationIdx, dir, openSeconds)
 }
 

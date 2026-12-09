@@ -514,7 +514,7 @@ function scheduledTurnbackDecision(s: GameState, depotId: DepotId, earliestDepar
   const depot = s.depots[depotId]
   const target = defaultPeakTurnbackStation(s.line!, depotId)
   const earliest = earliestDeparture ?? s.clock + plannedRunSeconds(s, depotApproachDistance(s, depotId)) + TERMINUS_DWELL
-  const departureAt = reserveOriginDeparture(s, depotId, earliest)
+  const departureAt = earliest
   const arrival = target === null ? null : predictStationArrival(s, depot.stationIdx, depotId, departureAt, target)
   const headwayMin = effectiveDepotHeadwayMin(s, depotId)
   const decision = advanceShortTurnFlag({
@@ -600,19 +600,6 @@ export function previewNextDepotDispatch(s: GameState, depotId: DepotId): DepotD
   return previewDepotDispatch(projected, depotId)
 }
 
-export function reserveOriginDeparture(s: GameState, depotId: DepotId, earliest: number): number {
-  const depot = s.depots[depotId]
-  const h = depotServiceHeadwayMin(s, depotId) * 60
-  const pair = shortTurnDirAndTarget(s)
-  const minGap = pair && depotId === pair.other ? h * 0.8 : h
-  const pending = s.trains.flatMap((train) => train.state !== 'out' && !train.toDepot && train.servicePlan?.originIdx === depot.stationIdx &&
-    train.servicePlan.dir === depotId ? [train.servicePlan.departureAt] : [])
-  const last = Math.max(...pending,
-    depot.lastServiceDepartureAt === undefined ? -Infinity : s.clock + (depot.lastServiceDepartureAt - s.time) * TIME_SCALE)
-  const at = Math.max(earliest, last + minGap)
-  return at
-}
-
 export function assignServicePlan(
   s: GameState,
   train: TrainState,
@@ -644,11 +631,29 @@ export function assignServicePlan(
   }
 }
 
+// 始发尚未执行时重排本班，不改变班次编号与交路。
+export function rebaseOriginServicePlan(s: GameState, train: TrainState, departureAt: number, originDwell: number) {
+  const plan = train.servicePlan
+  if (!plan || plan.started || train.stopIdx !== plan.originIdx) return
+  if (train.scheduledShortTurn && train.turnbackAt !== null) {
+    const slots = s.depots[train.originDepot].shortReturnSlots
+    const offset = turnbackTimingOffset(s, train.originDepot, train.turnbackAt).shortOriginToTb
+    const index = slots?.findIndex((slot) => Math.abs(slot - plan.departureAt - offset) < 0.01) ?? -1
+    if (slots && index >= 0) {
+      slots[index] = departureAt + offset
+      slots.sort((a, b) => a - b)
+    }
+  }
+  const { trip, kind, originIdx, headways } = plan
+  assignServicePlan(s, train, originIdx, departureAt, kind, originDwell)
+  train.servicePlan!.trip = trip
+  train.servicePlan!.headways = headways
+}
+
 export function planDepotTrain(s: GameState, train: TrainState) {
   const origin = s.depots[train.originDepot].stationIdx
   const distance = Math.abs(train.pos - stationStopPosition(s, origin, train.dir))
-  const at = reserveOriginDeparture(s, train.originDepot,
-    s.clock + plannedRunSeconds(s, distance) + TERMINUS_DWELL)
+  const at = s.clock + plannedRunSeconds(s, distance) + TERMINUS_DWELL
   assignServicePlan(s, train, origin, at, s.line!.loop ? 'loop' : train.scheduledShortTurn ? 'short' : 'full')
 }
 
@@ -664,7 +669,7 @@ export function planTurnbackDeparture(s: GameState, train: TrainState, terminal:
     train.turnbackAt = shortTurnAt
     train.destinationIdx = shortTurnAt ?? (train.dir === 0 ? s.stations.length - 1 : 0)
     train.scheduledShortTurn = shortTurnAt !== null
-    at = reserveOriginDeparture(s, depotId, s.clock + 30)
+    at = s.clock + 30
     if (cycleTarget != null && shortTurnAt === cycleTarget) {
       const travel = predictStationArrival(s, train.stopIdx, depotId, 0, cycleTarget)
       at = Math.max(at, turnbackSidingFreeAt(s, cycleTarget) - TURNBACK_CLEAR_SECONDS - travel)

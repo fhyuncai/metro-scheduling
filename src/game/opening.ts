@@ -82,7 +82,6 @@ interface Duty {
 interface DepotSim {
   lastDispatch: number
   nextDispatch: number
-  lastOrigin: number
   lastService: number
   peakActive: boolean
   nextShort: boolean
@@ -122,7 +121,6 @@ export function seedOpeningService(s: GameState) {
   const sims: DepotSim[] = [0, 1].map(() => ({
     lastDispatch: SHIFT_START,
     nextDispatch: SHIFT_START,
-    lastOrigin: -Infinity,
     lastService: -Infinity,
     peakActive: false,
     nextShort: false,
@@ -220,8 +218,7 @@ export function seedOpeningService(s: GameState) {
   const bookShortTurn = (depotId: DepotId, at: number, earliest: number) => {
     const sim = sims[depotId]
     const headway = headwayMin(scenario, at)
-    const minGap = shortPair && depotId === shortPair.other ? gapMin(depotId, at) * 60 * 0.8 : gapMin(depotId, at) * 60
-    const originDepart = Math.max(earliest, sim.lastOrigin + minGap)
+    const originDepart = earliest
     const target = defaultPeakTurnbackStation(s.line!, depotId)
     const arrival = target === null
       ? null
@@ -244,7 +241,6 @@ export function seedOpeningService(s: GameState) {
     })
     sim.peakActive = decision.peakActive
     sim.nextShort = decision.nextShort
-    sim.lastOrigin = originDepart
     if (decision.target !== null && arrival !== null) {
       const start = arrival + TURNBACK_CLEAR_SECONDS
       const reservations = sidingReservations.get(decision.target) ?? []
@@ -315,14 +311,13 @@ export function seedOpeningService(s: GameState) {
       if (holdForPlatform(duty, idx, at)) return
       const physical = stationDwellSeconds(s, idx)
       const ready = at + physical
-      // 环线没有终点站。回到车库所在站时按当前间隔接续。
-      const slot = Math.max(ready, nextLeave(sims[duty.dir].lastDispatch, duty.dir))
+      // 环线到站按正常停站接续，后续车库发车再按实际离站时刻调整。
       if (at >= s.endAt) {
         arm(duty, { type: 'inbound-dwell', t0: at, t1: at + TERMINUS_DWELL, idx, depotId: duty.dir })
         return
       }
       duty.pendingLap = true
-      arm(duty, { type: 'dwell', t0: at, t1: slot, idx, physical })
+      arm(duty, { type: 'dwell', t0: at, t1: ready, idx, physical })
       return
     }
     if (holdForPlatform(duty, idx, at)) return
@@ -388,8 +383,7 @@ export function seedOpeningService(s: GameState) {
     const approach = plannedRunSeconds(s, depotApproachDistance(s, depotId))
     let booked: { originDepart: number; target: number | null }
     if (!shortActive || (shortTurnBounds(s.line!) && !shortPending) || (!existing && (!shortPending || sim.shortNewRemaining === 0))) {
-      const originDepart = Math.max(at + approach + TERMINUS_DWELL, sim.lastOrigin + gapMin(depotId, at) * 60)
-      sim.lastOrigin = originDepart
+      const originDepart = at + approach + TERMINUS_DWELL
       sim.nextShort = true
       booked = { originDepart, target: null }
     } else {
@@ -455,6 +449,7 @@ export function seedOpeningService(s: GameState) {
       }
       const physical = stationDwellSeconds(s, duty.plan.originIdx)
       const leaveAt = Math.max(state.originDepartAt, at + physical)
+      duty.plan.departureAt = leaveAt
       arm(duty, { type: 'dwell', t0: at, t1: leaveAt, idx: duty.plan.originIdx, physical })
       return
     }
@@ -807,7 +802,8 @@ function placeDuty(
     train.lastArrival = gameToReal(state.t0)
     const elapsed = now - state.t0
     if (elapsed < state.physical - 1e-6) {
-      train.dwellTotal = state.physical
+      // 开局列车按统一首班时刻待发，长时间等候时只在最后正常关门时长内关门。
+      train.dwellTotal = Math.min(state.physical, stationDwellSeconds(s, state.idx))
       train.dwellT = state.physical - elapsed
       train.statusNote = '正常乘降'
     } else {

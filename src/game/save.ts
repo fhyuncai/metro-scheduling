@@ -6,7 +6,7 @@ import { TIME_SCALE } from './constants'
 import { buildGeo, retireAtTerminal } from './engine'
 import { createSignalSystem, syncSignalSystem } from './signals'
 import { createTurnbackFacilities } from './turnbacks'
-import { assignServicePlan, plannedFleetRequirements } from './servicePlan'
+import { assignServicePlan, plannedFleetRequirements, stationDwellSeconds } from './servicePlan'
 import type { GameState } from './types'
 
 const SAVE_KEY = 'metro-scheduling.save.v1'
@@ -139,6 +139,10 @@ export function loadGame(): GameState | null {
       if (!train.servicePlan && !train.toDepot) {
         assignServicePlan(s, train, train.stopIdx, s.clock, line.loop ? 'loop' : train.scheduledShortTurn ? 'short' : 'full')
         train.servicePlan!.started = train.depotMovement !== 'outbound' && train.state !== 'turnback'
+      }
+      if (train.state === 'dwell' && train.dwellT > 0 && train.servicePlan && !train.servicePlan.started &&
+        train.stopIdx === train.servicePlan.originIdx) {
+        train.dwellTotal = Math.min(train.dwellTotal, stationDwellSeconds(s, train.stopIdx))
       }
     }
     s.stations.forEach((station) => {

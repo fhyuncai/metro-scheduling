@@ -2,12 +2,14 @@ import { applyAction, depotTurnaroundDuration, initGame, startEvent, stepSimulat
 import { LINES } from '../src/game/data'
 import {
   BLOCK_LEN,
+  DECEL,
   DEPOT_APPROACH,
   MAX_DWELL,
   MAX_SUBSTEP,
   MEDICAL_DWELL,
   SHIFT_END,
   SHIFT_START,
+  TERMINUS_DWELL,
   TIME_SCALE,
   TRAIN_MOVE_SCALE,
   TRAIN_LEN,
@@ -31,6 +33,7 @@ import { demandFactor, effectiveDepotHeadwayMin, headwayMin, offPeakDemandScale,
 import { EVENT_DEFS } from '../src/game/events'
 import {
   blockSignalStopOffset,
+  departureSignalStopAdvance,
   entrySignalCrossDistance,
   signalLampDistance,
   stationStopPosition,
@@ -40,9 +43,10 @@ import {
 import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
 import { defaultPeakTurnbackStation, isTurnbackStation, sectionBlockCounts, shortTurnBounds } from '../src/game/infrastructure'
-import { canOperateTurnbackRoute, turnbackFacility, turnbackProtectsEntry, turnbackTrainVisibleOnTrack, turnbackWaitingReason } from '../src/game/turnbacks'
-import { assignServicePlan, depotServiceHeadwayMin, directionCruise, plannedArrivalAt, plannedFleetRequirements, previewDepotDispatch, previewNextDepotDispatch, sectionHeadwayMin, shortTurnCycleActive, stationUpcomingTrains, turnbackSidingFreeAt } from '../src/game/servicePlan'
+import { canOperateTurnbackRoute, turnbackFacility, turnbackSignalLockLabel, turnbackTrainVisibleOnTrack, turnbackWaitingReason } from '../src/game/turnbacks'
+import { assignServicePlan, depotApproachDistance, depotServiceHeadwayMin, directionCruise, plannedArrivalAt, plannedFleetRequirements, plannedRunSeconds, previewDepotDispatch, previewNextDepotDispatch, sectionHeadwayMin, shortTurnCycleActive, stationUpcomingTrains, turnbackSidingFreeAt, turnbackTimingOffset } from '../src/game/servicePlan'
 import { atCurrentStation } from '../src/game/train'
+import { BRAKE_DECEL } from '../src/game/trainMotion'
 import { dispatchTasks, trainWaitingReason } from '../src/game/operations'
 import { loadGame, saveGame } from '../src/game/save'
 
@@ -553,6 +557,169 @@ function intervalRedStopsAtItsOwnLamp(): boolean {
   return true
 }
 
+function highSpeedTrainBrakesForDistantRedSignals(): boolean {
+  const cases = ([0, 1] as const).flatMap((dir) => [0.1, 0.2].map((dt) => ({ dir, dt })))
+  for (const { dir, dt } of cases) {
+    for (const red of ['block', 'occupied', 'entry', 'departure'] as const) {
+      const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+      s.eventCooldownUntil = Infinity
+      s.depots.forEach((depot) => { depot.ready = [] })
+      const train = s.trains[0]
+      s.trains = [train]
+      const sectionIdx = 1
+      const stationIdx = dir === 0 ? sectionIdx + 1 : sectionIdx
+      const sign = dir === 0 ? 1 : -1
+      let target: number
+      if (red === 'block' || red === 'occupied') {
+        const boundaryIdx = 8
+        const signal = blockSignal(s, sectionIdx, boundaryIdx, dir)!
+        const boundary = (dir === 0 ? signal.protectedBlockIdx : signal.protectedBlockIdx + 1) * BLOCK_LEN
+        target = boundary - sign * blockSignalStopOffset(s, sectionIdx, boundaryIdx, dir)
+        if (red === 'block') {
+          applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx, dir, mode: 'closed' })
+        } else {
+          const blocker = structuredClone(train)
+          Object.assign(blocker, {
+            id: `${train.id}-blocker`, num: train.num + 100, dir, state: 'held',
+            depotMovement: null, hold: 'now', heldUntil: Infinity, emergencyStop: false, speed: 0,
+            stopIdx: dir === 0 ? sectionIdx : sectionIdx + 1, nextStopIdx: stationIdx,
+            pos: (signal.protectedBlockIdx + 0.5) * BLOCK_LEN,
+          })
+          s.trains.push(blocker)
+        }
+      } else {
+        target = stationStopPosition(s, stationIdx, dir) - sign * (red === 'entry'
+          ? entrySignalCrossDistance(s, stationIdx, dir)
+          : departureSignalStopAdvance(s, stationIdx, dir))
+        applyAction(s, { type: 'setSignalMode', signalType: red === 'entry' ? 'entry' : 'departure', stationIdx, dir, mode: 'closed' })
+      }
+      Object.assign(train, {
+        dir, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+        toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+        stopIdx: dir === 0 ? sectionIdx : sectionIdx + 1, nextStopIdx: stationIdx,
+        pos: target - sign * 3000, speed: 160 / 3.6, skip: red === 'departure',
+      })
+      let maxDrop = 0
+      let beganBraking = false
+      let firstBrakeDistance = 0
+      for (let i = 0; i < 1200 && train.speed > 1e-5; i++) {
+        const before = train.speed
+        const distance = (target - train.pos) * sign
+        stepSimulation(s, dt)
+        const drop = before - train.speed
+        maxDrop = Math.max(maxDrop, drop)
+        if (!beganBraking && drop > 0.01) { beganBraking = true; firstBrakeDistance = distance }
+        if (train.emergencyStop || train.state !== 'run') return false
+      }
+      if (!beganBraking || firstBrakeDistance < 1800 || maxDrop > DECEL * dt + 0.02 ||
+        train.speed > 1e-5 || Math.abs(train.pos - target) > 0.5) return false
+      if (red === 'block') {
+        applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx: 8, dir, mode: 'auto' })
+        const stoppedAt = train.pos
+        stepSimulation(s, 1)
+        if (train.speed <= 0 || (train.pos - stoppedAt) * sign <= 0) return false
+      }
+    }
+  }
+  return true
+}
+
+function distantSignalPreviewDoesNotConsumeAuthority(): boolean {
+  const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  s.depots.forEach((depot) => { depot.ready = [] })
+  const train = s.trains[0]
+  s.trains = [train]
+  Object.assign(train, {
+    dir: 0, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+    toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+    stopIdx: 1, nextStopIdx: 2, pos: 10600, speed: 160 / 3.6, skip: false,
+  })
+  const sectionIdx = 1
+  applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx: 8, dir: 0, mode: 'once' })
+  applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx: 9, dir: 0, mode: 'closed' })
+  const once = blockSignal(s, sectionIdx, 8, 0)!
+  syncSignalSystem(s)
+  const preview = movementSignalLimit(s, train, 0.2, BRAKE_DECEL)
+  return preview.signalStopDistance !== null && preview.signalStopDistance > BLOCK_LEN &&
+    once.onceFor === null && s.signals.blocks[0][once.protectedBlockIdx].reservedBy === null
+}
+
+function highSpeedTrainPreviewsSignalBeyondPassedStation(): boolean {
+  for (const dir of [0, 1] as const) {
+    const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+    s.eventCooldownUntil = Infinity
+    s.depots.forEach((depot) => { depot.ready = [] })
+    const train = s.trains[0]
+    s.trains = [train]
+    const stationIdx = 2
+    const sectionIdx = dir === 0 ? stationIdx : stationIdx - 1
+    const boundaryIdx = dir === 0 ? 0 : s.geo!.sectionBlocks[sectionIdx] - 2
+    const signal = blockSignal(s, sectionIdx, boundaryIdx, dir)!
+    const boundary = (dir === 0 ? signal.protectedBlockIdx : signal.protectedBlockIdx + 1) * BLOCK_LEN
+    const sign = dir === 0 ? 1 : -1
+    const target = boundary - sign * blockSignalStopOffset(s, sectionIdx, boundaryIdx, dir)
+    Object.assign(train, {
+      dir, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+      toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+      stopIdx: stationIdx - sign, nextStopIdx: stationIdx, pos: target - sign * 3000,
+      speed: 160 / 3.6, skip: true,
+    })
+    applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx, dir, mode: 'closed' })
+    let maxDrop = 0
+    for (let i = 0; i < 1200 && train.speed > 1e-5; i++) {
+      const before = train.speed
+      stepSimulation(s, 0.1)
+      maxDrop = Math.max(maxDrop, before - train.speed)
+      if (train.emergencyStop || train.state !== 'run') return false
+    }
+    if (train.stopIdx !== stationIdx || train.speed > 1e-5 || maxDrop > DECEL * 0.1 + 0.02 ||
+      Math.abs(train.pos - target) > 0.5) return false
+  }
+  return true
+}
+
+function distantPassDoesNotPrematurelyReserveDeparture(): boolean {
+  for (const mode of ['auto', 'once'] as const) {
+    const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+    s.eventCooldownUntil = Infinity
+    s.depots.forEach((depot) => { depot.ready = [] })
+    const train = s.trains[0]
+    s.trains = [train]
+    Object.assign(train, {
+      dir: 0, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+      toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+      stopIdx: 1, nextStopIdx: 2, pos: s.geo!.km[2] - 3000, speed: 35, skip: true,
+    })
+    applyAction(s, { type: 'setSignalMode', signalType: 'departure', stationIdx: 2, dir: 0, mode })
+    const signal = s.signals.departures.find((item) => item.stationIdx === 2 && item.dir === 0)!
+    stepSimulation(s, 0.2)
+    if (train.speed < 35 || signal.requestedBy !== null || signal.controlMode !== mode) return false
+  }
+  return true
+}
+
+function distantSignalPreviewWorksAcrossLoopBoundary(): boolean {
+  for (const dir of [0, 1] as const) {
+    const s = initGame({ lineId: '4', scenarioId: 'weekday' })
+    const train = s.trains[0]
+    s.trains = [train]
+    const signal = s.signals.blockSignals.filter((item) => item.dir === dir)
+      .sort((a, b) => dir === 0 ? a.protectedBlockIdx - b.protectedBlockIdx : b.protectedBlockIdx - a.protectedBlockIdx)[0]
+    if (!signal) return false
+    const boundary = (dir === 0 ? signal.protectedBlockIdx : signal.protectedBlockIdx + 1) * BLOCK_LEN
+    const sign = dir === 0 ? 1 : -1
+    const target = boundary - sign * blockSignalStopOffset(s, signal.sectionIdx, signal.boundaryIdx, dir)
+    const pos = ((target - sign * 2500) % s.geo!.total + s.geo!.total) % s.geo!.total
+    Object.assign(train, { dir, state: 'run', depotMovement: null, pos, speed: 160 / 3.6 })
+    applyAction(s, { type: 'setBlockSignalMode', sectionIdx: signal.sectionIdx, boundaryIdx: signal.boundaryIdx, dir, mode: 'closed' })
+    syncSignalSystem(s)
+    const preview = movementSignalLimit(s, train, 0.2, BRAKE_DECEL)
+    if (preview.signalStopDistance === null || Math.abs(preview.signalStopDistance - 2500) > 0.01) return false
+  }
+  return true
+}
+
 function followerReachesEntryInsteadOfFreezingBetweenSignals(): boolean {
   const s = initGame({ lineId: '18', scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
@@ -613,7 +780,8 @@ function turnbackSidingAndInterlockingWork(): boolean {
   syncSignalSystem(s)
   const platformEntry = s.signals.entries.find((signal) => signal.stationIdx === stationIdx && signal.dir === 0)!
   const approachBlock = blockIndexAt(s, s.geo!.km[stationIdx] - 1)
-  if (platformEntry.aspect !== 'red' || s.signals.blocks[0][approachBlock].occupiedBy !== null) return false
+  if (platformEntry.aspect !== 'red' || entrySignalAspect(s, stationIdx, 1) !== 'green' ||
+    s.signals.blocks[0][approachBlock].occupiedBy !== null) return false
 
   advanceClockTo(s, train.turnbackReadyAt)
   stepSimulation(s, 0.1)
@@ -621,6 +789,16 @@ function turnbackSidingAndInterlockingWork(): boolean {
     !turnbackTrainVisibleOnTrack(train) || train.pos !== platformPosition ||
     !train.statusNote.includes('车门关闭')
   ) return false
+  const followingPlatformTrain = structuredClone(train)
+  Object.assign(followingPlatformTrain, {
+    id: `${train.id}-following`, num: train.num + 101, state: 'run', turnbackPhase: null,
+    stopIdx: stationIdx - 1, nextStopIdx: stationIdx, speed: 0,
+    pos: s.geo!.km[stationIdx] - entrySignalCrossDistance(s, stationIdx, 0) - 20,
+  })
+  s.trains.push(followingPlatformTrain)
+  syncSignalSystem(s)
+  if (!canOperateTurnbackRoute(s, stationIdx)) return false
+  s.trains.pop()
   applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 0, mode: 'open' })
   applyAction(s, { type: 'setSignalMode', signalType: 'departure', stationIdx: stationIdx - 1, dir: 0, mode: 'open' })
   if (!canOperateTurnbackRoute(s, stationIdx)) return false
@@ -635,6 +813,7 @@ function turnbackSidingAndInterlockingWork(): boolean {
     turnbackTrainVisibleOnTrack(train) ||
     facility.sidingBlock.reservedBy !== train.id ||
     entrySignalAspect(s, stationIdx, 0) !== 'red' ||
+    entrySignalAspect(s, stationIdx, 1) !== 'green' ||
     departureSignalAspect(s, stationIdx - 1, 0) !== 'red' ||
     train.expressStops !== null || train.overrideEnabled || train.overrideSignals ||
     train.skip || train.manualVmax !== null
@@ -682,13 +861,23 @@ function turnbackSidingAndInterlockingWork(): boolean {
     train.skip || train.manualVmax !== null
   ) return false
   train.hold = 'none'
+  s.trains.push(followingPlatformTrain)
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 0, mode: 'auto' })
+  if (!canOperateTurnbackRoute(s, stationIdx)) return false
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 0, mode: 'closed' })
+  if (canOperateTurnbackRoute(s, stationIdx)) return false
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 0, mode: 'auto' })
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 1, mode: 'closed' })
+  if (canOperateTurnbackRoute(s, stationIdx)) return false
+  // 人工常闭时站台有车不能抢出线；站台清空后才可利用常闭保护。
+  s.trains = s.trains.filter((candidate) => candidate !== queued && candidate !== followingPlatformTrain)
   if (!canOperateTurnbackRoute(s, stationIdx)) return false
   applyAction(s, { type: 'operateTurnbackRoute', stationIdx })
   if (facility.route?.kind !== 'to_mainline') return false
   advanceClockTo(s, facility.route.releaseAt)
   stepSimulation(s, 0.1)
   return train.state === 'dwell' && train.dir === 1 && train.turnbackAt === null &&
-    turnbackTrainVisibleOnTrack(train) && turnbackTrainVisibleOnTrack(queued) &&
+    turnbackTrainVisibleOnTrack(train) &&
     train.pos === stationStopPosition(s, stationIdx, 1) &&
     facility.route === null && facility.sidingBlock.occupiedBy === null
 }
@@ -872,7 +1061,7 @@ function shortTurnPeakWindowsFollowTimetable(): boolean {
   return true
 }
 
-function sharedSidingProtectsExitAndAcceptsEarlierSlots(): boolean {
+function sharedSidingGivesMainlinePriorityAndAcceptsEarlierSlots(): boolean {
   const s = initGame({ lineId: '13', scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
   s.clock = 8 * 3600
@@ -897,13 +1086,36 @@ function sharedSidingProtectsExitAndAcceptsEarlierSlots(): boolean {
   following.stopIdx = station + 1
   following.nextStopIdx = station
   following.pos = s.geo!.km[station] + entrySignalCrossDistance(s, station, 1) + 20
-  following.speed = 0
+  following.speed = 10
   following.depotMovement = null
+  facility.controlMode = 'manual'
   syncSignalSystem(s)
-  if (!turnbackProtectsEntry(s, station, 1) || entrySignalAspectForTrain(s, station, 1, following.id) !== 'red' ||
-    !canOperateTurnbackRoute(s, station)) return false
-  applyAction(s, { type: 'operateTurnbackRoute', stationIdx: station })
-  if (facility.route?.kind !== 'to_mainline') return false
+  if (entrySignalAspectForTrain(s, station, 1, following.id) !== 'green' || canOperateTurnbackRoute(s, station)) return false
+  const before = following.pos
+  stepSimulation(s, 0.1)
+  if (following.pos >= before || following.speed <= 0 || facility.route) return false
+  following.pos = before
+  following.speed = 0
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: station, dir: 1, mode: 'closed' })
+  following.speed = 10
+  if (canOperateTurnbackRoute(s, station)) return false
+  following.speed = 0
+  following.pos -= 30
+  if (canOperateTurnbackRoute(s, station)) return false
+  following.pos += 30
+  const platform = structuredClone(following)
+  Object.assign(platform, {
+    id: `${following.id}-platform`, dir: 0, state: 'dwell', stopIdx: station,
+    pos: stationStopPosition(s, station, 0), speed: 0,
+  })
+  s.trains.push(platform)
+  if (canOperateTurnbackRoute(s, station)) return false
+  s.trains.pop()
+  if (!canOperateTurnbackRoute(s, station)) return false
+  facility.controlMode = 'auto'
+  stepSimulation(s, 0.1)
+  if (facility.route?.kind !== 'to_mainline' || entrySignalAspect(s, station, 1) !== 'red' ||
+    entrySignalAspect(s, station, 0) !== 'green') return false
 
   facility.route = null
   facility.sidingBlock.occupiedBy = null
@@ -918,6 +1130,65 @@ function sharedSidingProtectsExitAndAcceptsEarlierSlots(): boolean {
   s.trains = [stored]
   return turnbackSidingFreeAt(s, station, s.clock + 100) === s.clock + 100 &&
     turnbackSidingFreeAt(s, station, s.clock + 600) > s.clock + 600
+}
+
+function turnbackRouteLocksOnlyItsOwnEntryDirection(): boolean {
+  for (const kind of ['to_siding', 'to_mainline'] as const) {
+    for (const routeDir of [0, 1] as const) {
+      const s = initGame({ lineId: '2', scenarioId: 'weekday' })
+      s.eventCooldownUntil = Infinity
+      s.depots.forEach((depot) => { depot.ready = [] })
+      const station = defaultPeakTurnbackStation(s.line!, 0)!
+      const otherDir = routeDir === 0 ? 1 : 0
+      const facility = turnbackFacility(s, station)!
+      const routeTrain = structuredClone(s.trains[0])
+      Object.assign(routeTrain, {
+        id: 'route-train', dir: routeDir, state: 'turnback',
+        turnbackPhase: kind === 'to_siding' ? 'entering' : 'exiting',
+        turnbackAt: station, stopIdx: station, nextStopIdx: station,
+        depotMovement: null, hold: 'none', emergencyStop: false, speed: 0,
+        pos: stationStopPosition(s, station, routeDir),
+      })
+      const through = structuredClone(routeTrain)
+      Object.assign(through, {
+        id: 'through-train', dir: otherDir, state: 'run', turnbackPhase: null,
+        turnbackAt: null, scheduledShortTurn: false, toDepot: false, servicePlan: null,
+        stopIdx: station + (otherDir === 0 ? -1 : 1), nextStopIdx: station,
+        pos: s.geo!.km[station] + (otherDir === 0 ? -1 : 1) * (entrySignalCrossDistance(s, station, otherDir) + 200),
+        speed: 15,
+      })
+      s.trains = [routeTrain, through]
+      facility.route = { kind, trainId: routeTrain.id, dir: routeDir, releaseAt: s.time + 100 }
+      facility.sidingBlock.reservedBy = kind === 'to_siding' ? routeTrain.id : null
+      facility.sidingBlock.occupiedBy = kind === 'to_mainline' ? routeTrain.id : null
+      syncSignalSystem(s)
+      if (entrySignalAspect(s, station, routeDir) !== 'red' || entrySignalAspect(s, station, otherDir) !== 'green' ||
+        turnbackSignalLockLabel(s, 'entry', station, routeDir) === null ||
+        turnbackSignalLockLabel(s, 'entry', station, otherDir) !== null ||
+        entrySignalAspectForTrain(s, station, otherDir, through.id) !== 'green') return false
+      applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: station, dir: routeDir, mode: 'open' })
+      if (entrySignalAspect(s, station, routeDir) !== 'red') return false
+      applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: station, dir: routeDir, mode: 'auto' })
+      const before = through.pos
+      stepSimulation(s, 0.1)
+      if ((otherDir === 0 ? through.pos <= before : through.pos >= before) || through.speed <= 0 || through.emergencyStop) return false
+      applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: station, dir: otherDir, mode: 'closed' })
+      if (entrySignalAspect(s, station, otherDir) !== 'red') return false
+      applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx: station, dir: otherDir, mode: 'auto' })
+      if (entrySignalAspect(s, station, otherDir) !== 'green') return false
+      const platform = structuredClone(through)
+      Object.assign(platform, { id: 'platform-train', state: 'dwell', stopIdx: station,
+        pos: stationStopPosition(s, station, otherDir), speed: 0 })
+      s.trains = [routeTrain, platform]
+      syncSignalSystem(s)
+      if (entrySignalAspect(s, station, otherDir) !== 'red') return false
+      s.trains = []
+      facility.route = null
+      syncSignalSystem(s)
+      if (entrySignalAspect(s, station, routeDir) !== 'green' || entrySignalAspect(s, station, otherDir) !== 'green') return false
+    }
+  }
+  return true
 }
 
 function peakEndFinishesCurrentTurn(): boolean {
@@ -1043,11 +1314,14 @@ function returnLeavesWhenNextTrainIsInsideSixMinutes(): boolean {
   follower.stopIdx = stationIdx + 1
   follower.nextStopIdx = stationIdx
   follower.pos = s.geo!.km[stationIdx] + entrySignalCrossDistance(s, stationIdx, 1) + 20
+  if (canOperateTurnbackRoute(s, stationIdx)) return false
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 1, mode: 'closed' })
   if (!canOperateTurnbackRoute(s, stationIdx)) return false
   follower.pos = s.geo!.km[stationIdx] + entrySignalCrossDistance(s, stationIdx, 1) - 10
   if (canOperateTurnbackRoute(s, stationIdx)) return false
   if (turnbackWaitingReason(s, facility, train) !== '等待正线留出间隔') return false
   follower.pos = stationStopPosition(s, terminal, 1)
+  applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir: 1, mode: 'auto' })
   const leader = structuredClone(follower)
   Object.assign(leader, {
     id: `${train.id}-ahead`, num: train.num + 2, state: 'run', dir: 1,
@@ -2403,7 +2677,7 @@ function automaticTurnbackRespectsManualControl(): boolean {
   return train.state === 'dwell' && train.dir === 1 && train.destinationIdx === shortTurnBounds(s.line!)![0] && facility.sidingBlock.occupiedBy === null
 }
 
-function originWaitsForPlannedDeparture(): boolean {
+function originDepartureRebasesOutdatedPlan(): boolean {
   const s = initGame({ lineId: '1', scenarioId: 'weekday' })
   s.eventCooldownUntil = Infinity
   s.depots.forEach((depot) => { depot.ready = [] })
@@ -2416,12 +2690,106 @@ function originWaitsForPlannedDeparture(): boolean {
   train.dwellTotal = 0
   const departure = s.clock + 60
   assignServicePlan(s, train, 0, departure, 'full')
-  stepSimulation(s, 19)
-  if (train.state !== 'dwell' || train.servicePlan!.started || !train.statusNote.includes('运行图')) return false
-  stepSimulation(s, 2)
-  if (train.state !== 'run' || train.departAt < departure || !train.servicePlan!.started) return false
+  const trip = train.servicePlan!.trip
+  const headway = train.servicePlan!.headways[1]
+  s.depots[0].dispatchStrategy = 'continuous'
+  stepSimulation(s, 0.2)
+  if (train.state !== 'run' || train.departAt >= departure || !train.servicePlan!.started ||
+    Math.abs(train.servicePlan!.departureAt - train.departAt) > 0.01 || train.servicePlan!.trip !== trip ||
+    train.servicePlan!.headways[1] !== headway) return false
   const future = stationUpcomingTrains(s, 2, 0)
   return future.length === 1 && future[0].train.id === train.id && stationUpcomingTrains(s, 0, 0).length === 0
+}
+
+function depotOriginLeavesAfterDwellAndKeepsDoorsOpenAtRed(): boolean {
+  const setup = (closed: boolean) => {
+    const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+    s.eventCooldownUntil = Infinity
+    s.trains = []
+    s.depots[1].ready = []
+    s.depots[0].lastServiceDepartureAt = s.time
+    if (closed) applyAction(s, { type: 'setSignalMode', signalType: 'departure', stationIdx: 0, dir: 0, mode: 'closed' })
+    const launchedAt = s.clock
+    applyAction(s, { type: 'dispatchDepot', depotId: 0 })
+    const train = s.trains[0]
+    return { s, train, launchedAt }
+  }
+  const clear = setup(false)
+  if (!clear.train?.servicePlan || Math.abs(clear.train.servicePlan.departureAt - clear.launchedAt -
+    plannedRunSeconds(clear.s, depotApproachDistance(clear.s, 0)) - TERMINUS_DWELL) > 0.01 ||
+    clear.train.servicePlan.arrivals[1] === null) return false
+  const nextStationRun = clear.train.servicePlan.arrivals[1]! - clear.train.servicePlan.departureAt
+  for (let i = 0; i < 200 && clear.train.depotMovement === 'outbound'; i++) stepSimulation(clear.s, 0.2)
+  if (clear.train.depotMovement !== null || clear.train.state !== 'dwell' || !clear.train.servicePlan) return false
+  const plan = clear.train.servicePlan
+  const trip = plan.trip
+  const expected = clear.s.clock + clear.train.dwellT
+  if (Math.abs(plan.departureAt - expected) > 1 || plan.arrivals[0] === null ||
+    Math.abs(plan.arrivals[0]! - clear.s.clock) > 1 || plan.arrivals[1] === null ||
+    Math.abs(plan.arrivals[1]! - plan.departureAt - nextStationRun) > 0.01) return false
+  for (let i = 0; i < 200 && clear.train.state === 'dwell'; i++) stepSimulation(clear.s, 0.2)
+  if (clear.train.state !== 'run' || Math.abs(clear.train.departAt - expected) > 1 ||
+    !clear.train.servicePlan?.started || clear.train.servicePlan.trip !== trip) return false
+
+  const blocked = setup(true)
+  if (!blocked.train) return false
+  for (let i = 0; i < 400 && (blocked.train.depotMovement === 'outbound' || blocked.train.dwellT > 0); i++) stepSimulation(blocked.s, 0.2)
+  if (blocked.train.state !== 'dwell' || !blocked.train.doorsOpenWhileWaiting || !blocked.train.servicePlan) return false
+  const plannedDeparture = blocked.train.servicePlan.departureAt
+  const boarded = blocked.train.lastBoard
+  blocked.s.stations[0].wait[0] += 20
+  stepSimulation(blocked.s, 5)
+  if (!blocked.train.doorsOpenWhileWaiting || blocked.train.lastBoard <= boarded || blocked.train.state !== 'dwell') return false
+  applyAction(blocked.s, { type: 'setSignalMode', signalType: 'departure', stationIdx: 0, dir: 0, mode: 'auto' })
+  for (let i = 0; i < 50 && blocked.train.state === 'dwell'; i++) stepSimulation(blocked.s, 0.2)
+  return blocked.train.state === 'run' && !blocked.train.doorsOpenWhileWaiting &&
+    blocked.train.servicePlan?.started === true && blocked.train.servicePlan.departureAt === plannedDeparture
+}
+
+function openingDoorsStayOpenUntilDepartureIsNear(): boolean {
+  const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  const train = s.trains.find((candidate) => candidate.stopIdx === 0 && candidate.dir === 0)!
+  stepSimulation(s, 200 / TIME_SCALE)
+  if (train.state !== 'dwell' || train.dwellT <= train.dwellTotal * 0.35 || train.statusNote.includes('车门已关')) return false
+  stepSimulation(s, 95 / TIME_SCALE)
+  return train.state === 'dwell' && train.dwellT <= train.dwellTotal * 0.35 &&
+    train.dwellT > 0 && train.servicePlan?.started === false
+}
+
+function loopOpeningDoesNotHoldClosedAtOrigin(): boolean {
+  for (const scenarioId of ['weekday', 'peak', 'evening', 'weekend']) {
+    const s = initGame({ lineId: '4', scenarioId })
+    if (s.trains.some((train) => train.state === 'dwell' && train.servicePlan && !train.servicePlan.started &&
+      train.stopIdx === train.servicePlan.originIdx && train.dwellT <= 0 && train.servicePlan.departureAt > s.clock)) return false
+  }
+  return true
+}
+
+function depotShortTurnForecastTracksActualDwell(): boolean {
+  const s = initGame({ lineId: '13', scenarioId: 'weekday' })
+  s.eventCooldownUntil = Infinity
+  s.clock = 8 * 3600
+  s.trains = []
+  s.depots[1].ready = []
+  const depot = s.depots[0]
+  depot.shortTurnWindowStart = 6.5 * 3600
+  depot.plannedFullRemaining = 0
+  depot.plannedShortRemaining = 1
+  depot.plannedShortNewRemaining = 1
+  depot.peakShortTurnActive = true
+  depot.nextDepartureShortTurn = true
+  depot.shortReturnSlots = []
+  s.stations[0].wait[0] = 500
+  applyAction(s, { type: 'dispatchDepot', depotId: 0 })
+  const train = s.trains[0]
+  if (!train?.scheduledShortTurn || train.turnbackAt === null || !train.servicePlan) return false
+  const offset = turnbackTimingOffset(s, 0, train.turnbackAt).shortOriginToTb
+  const originalDeparture = train.servicePlan.departureAt
+  if (!depot.shortReturnSlots.some((slot) => Math.abs(slot - originalDeparture - offset) < 0.01)) return false
+  for (let i = 0; i < 200 && train.depotMovement === 'outbound'; i++) stepSimulation(s, 0.2)
+  return train.state === 'dwell' && !!train.servicePlan && train.servicePlan.departureAt > originalDeparture + 5 &&
+    depot.shortReturnSlots.some((slot) => Math.abs(slot - train.servicePlan!.departureAt - offset) < 0.01)
 }
 
 function incidentReleasePreservesStoredTrain(): boolean {
@@ -2657,7 +3025,7 @@ function line18PeakFleetAndManualStrategies(): boolean {
       i > 0 && (at - times[i - 1] < 6.5 * 60 || at - times[i - 1] > 9 * 60)))) return false
     if (arrivals.some((times) => times.length < 15 || times.some((at, i) => i > 0 && at - times[i - 1] > 6.5 * 60))) return false
 
-    for (const [strategy, expected] of [['peak', 3], ['continuous', 2], ['offpeak', 7]] as const) {
+    for (const [strategy, expected] of [['offpeak', 7], ['peak', 3], ['continuous', 2]] as const) {
       applyAction(s, { type: 'setHeadwayStrategy', strategy })
       const departures: number[][] = [[], []]
       const until = s.clock + (strategy === 'offpeak' ? 40 : 20) * 60
@@ -2713,7 +3081,14 @@ function oldFleetPlanSaveMigratesOnce(): boolean {
       depot.plannedFullTarget !== plan.full[depot.id])) return false
     if (!saveGame(restored)) return false
     const again = loadGame()
-    return !!again && again.depots.every((depot) => depot.plannedFullRemaining === plan.full[depot.id] - old.full[depot.id])
+    if (!again || again.depots.some((depot) => depot.plannedFullRemaining !== plan.full[depot.id] - old.full[depot.id])) return false
+    const opening = initGame({ lineId: '1', scenarioId: 'weekday' })
+    const first = opening.trains.find((train) => train.stopIdx === 0 && train.dir === 0)!
+    first.dwellTotal = 300
+    first.dwellT = 60
+    if (!saveGame(opening)) return false
+    const migrated = loadGame()?.trains.find((train) => train.id === first.id)
+    return !!migrated && migrated.dwellT > migrated.dwellTotal * 0.35
   } finally {
     if (original) Object.defineProperty(globalThis, 'localStorage', original)
     else Reflect.deleteProperty(globalThis, 'localStorage')
@@ -2744,7 +3119,11 @@ check(aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(), '绿灯目视发�
 check(sectionalPlansSurvivePeakChanges(), '车不够时折返点以内间隔短于全程配车，已发出班次在间隔变化后仍按原计划评价')
 check(terminalReusesVehicleAndReturnsAtClosing(), '全程车应在终点回库，整备后按计划再次出库，收班时回库')
 check(automaticTurnbackRespectsManualControl(), '计划折返自动办理，人工模式和常闭信号应暂停自动进路，待办准确反映条件')
-check(originWaitsForPlannedDeparture(), '始发班次不得提前发车，车站预告应只包含尚未服务的在线班次')
+check(originDepartureRebasesOutdatedPlan(), '始发停站结束即可发车，过时运行图随实际发车时刻重排')
+check(depotOriginLeavesAfterDwellAndKeepsDoorsOpenAtRed(), '出库后按实际停站安排运行图，正常立即发车，信号红灯时开门等待')
+check(openingDoorsStayOpenUntilDepartureIsNear(), '开局首班车临近发车时才关门，避免长时间关门候发')
+check(loopOpeningDoesNotHoldClosedAtOrigin(), '环线回放按正常停站接续，不在始发站关门等待运行图')
+check(depotShortTurnForecastTracksActualDwell(), '区间车始发停站时间变化时，折返预测与本车运行图同步更新')
 check(incidentReleasePreservesStoredTrain(), '事件防护解除不得把存放线列车直接变为正线运行或破坏折返接续')
 
 check(manualOnceIgnoresOccupiedBlocks(), '人工开放一次不受出站闭塞或入站站台占用判断限制')
@@ -2772,6 +3151,11 @@ check(loopRunsBothDirections(), '4号线内外圈应从两座车库按相反方�
 check(visualSectionDistanceRepeatsBlocks(), '每个闭塞应使用固定显示长度，多闭塞站间只增加闭塞份数')
 check(intervalSignalsFollowProtectedBlocks(), '每个内部闭塞边界应有独立双向区间信号并支持人工控制')
 check(intervalRedStopsAtItsOwnLamp(), '区间红灯应只受下一闭塞控制，并让正反向列车停在本架信号前')
+check(highSpeedTrainBrakesForDistantRedSignals(), '机场线高速列车在两方向提前为区间、占用、入站和过站出站红灯制动，平稳停在信号前')
+check(distantSignalPreviewDoesNotConsumeAuthority(), '预看远处区间信号时不提前占用闭塞或消耗开放一次授权')
+check(highSpeedTrainPreviewsSignalBeyondPassedStation(), '机场线高速跳站车可提前为下一区间红灯制动')
+check(distantPassDoesNotPrematurelyReserveDeparture(), '远处过站车预看出站信号时不提前占用自动进路或开放一次授权')
+check(distantSignalPreviewWorksAcrossLoopBoundary(), '环线跨越起点时双方向均可提前预看区间红灯')
 check(followerReachesEntryInsteadOfFreezingBetweenSignals(), '后车越过区间灯后应继续停到入站信号，不得停在两灯之间')
 check(turnbackSidingAndInterlockingWork(), '小交路应经过独立存放线，并以互斥道岔进路闭锁冲突正线信号')
 check(peakDispatchAlternatesShortTurns(), '两端车库在高峰均可发小交路，固定平峰不开小交路')
@@ -2781,7 +3165,8 @@ check(scheduledShortTurnReturnsToTerminal(), '单中间折返站区间车应换�
 check(peakShortTurnKeepsCycling(), '双中间折返站区间车应在两站之间持续往返')
 check(noShortTurnUsesPeakFullService(), '没有中间折返站的线路只开全程车，并在高峰缩短间隔')
 check(shortTurnPeakWindowsFollowTimetable(), '双车库区间车按工作日早晚高峰时刻表投放，单折返站不得堵塞，周末和节假日不开区间车')
-check(sharedSidingProtectsExitAndAcceptsEarlierSlots(), '共用存放线保护出线站台，并允许其他列车预约更早的空闲时隙')
+check(sharedSidingGivesMainlinePriorityAndAcceptsEarlierSlots(), '存放线车辆让行正线，人工常闭且站台空闲时可办理出线，并允许预约更早的空闲时隙')
+check(turnbackRouteLocksOnlyItsOwnEntryDirection(), '折返进路仅锁闭道岔接入方向的入站信号，正线方向仍受正常占用与人工控制')
 check(peakEndFinishesCurrentTurn(), '高峰结束后完成正在进行的折返，改往线路终点')
 check(returnLeavesWhenNextTrainIsInsideSixMinutes(), '折返出线在前后车都拉开约1分钟时进入上行，航头方向不到6分钟也能出线')
 check(immediateDepartureClosesDoorsAndRebasesPlan(), '停站列车可立即关门发车，未开始的运行图改从当前时刻重排')

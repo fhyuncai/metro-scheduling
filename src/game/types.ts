@@ -57,6 +57,7 @@ export interface TrainState {
   state: TrainStateKind
   dwellT: number
   dwellTotal: number
+  doorsOpenWhileWaiting?: boolean
   pax: number
   cap: number
   skip: boolean

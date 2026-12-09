@@ -114,14 +114,16 @@ function signedFromStation(s: GameState, train: TrainState, stationIdx: number, 
   return distance
 }
 
-function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, ahead: boolean, protectedEntry = false): number {
+function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, ahead: boolean, protectedEntry = false, waitingTurnback = false): number {
   const cruise = Math.max(1, directionCruise(s, dir))
   let nearest = Infinity
   for (const train of s.trains) {
     if (train.id === selfId || train.state === 'out' || train.dir !== dir || train.depotMovement !== null) continue
     if (train.state === 'turnback' && ['entering', 'stored', 'awaiting_out', 'exiting'].includes(train.turnbackPhase ?? '')) continue
+    if (!ahead && waitingTurnback && train.turnbackPhase === 'platform' && train.stopIdx === stationIdx && train.speed <= 0.01) continue
     const signed = signedFromStation(s, train, stationIdx, dir)
-    if (!ahead && protectedEntry && signed < -entrySignalCrossDistance(s, stationIdx, dir)) continue
+    // 只有信号已保护且列车在信号机前停稳，才能把它视为已受保护。
+    if (!ahead && protectedEntry && signed < -entrySignalCrossDistance(s, stationIdx, dir) && train.speed <= 0.01) continue
     if (ahead) {
       if (signed <= PASSED_PLATFORM_M) continue
       nearest = Math.min(nearest, signed / cruise)
@@ -134,8 +136,8 @@ function sameDirectionGapSeconds(s: GameState, stationIdx: number, dir: Dir, sel
 }
 
 // 下一列同向列车到达本站还要多少游戏秒。已经越过站台的车不计入。
-function nearestApproachSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, protectedEntry = false): number {
-  return sameDirectionGapSeconds(s, stationIdx, dir, selfId, false, protectedEntry)
+function nearestApproachSeconds(s: GameState, stationIdx: number, dir: Dir, selfId: string, protectedEntry = false, waitingTurnback = false): number {
+  return sameDirectionGapSeconds(s, stationIdx, dir, selfId, false, protectedEntry, waitingTurnback)
 }
 
 // 同向前车离开本站已经多久。刚越过站台、距离还很近的车由进站检查挡住。
@@ -184,9 +186,40 @@ function exitGapNeeds(s: GameState, train: TrainState): { behind: number; ahead:
 
 function automaticRouteControlBlocked(s: GameState, facility: TurnbackFacilityState): boolean {
   const train = turnbackTrain(s, facility)
-  if (!train) return false
+  if (!train || train.turnbackPhase !== 'platform') return false
   return s.signals.entries.some((signal) => signal.stationIdx === facility.stationIdx &&
     signal.dir === train.dir && signal.controlMode === 'closed')
+}
+
+function manualEntryClosed(s: GameState, stationIdx: number, dir: Dir): boolean {
+  return s.signals.entries.some((signal) => signal.stationIdx === stationIdx &&
+    signal.dir === dir && signal.controlMode === 'closed')
+}
+
+function stationHasManualClosure(s: GameState, stationIdx: number): boolean {
+  return ([0, 1] as Dir[]).some((dir) => manualEntryClosed(s, stationIdx, dir))
+}
+
+function stationClearOfOtherTrains(s: GameState, stationIdx: number, trainId: string): boolean {
+  return s.trains.every((train) => {
+    if (train.id === trainId || train.state === 'out' || train.depotMovement !== null ||
+      (train.state === 'turnback' && ['stored', 'awaiting_out'].includes(train.turnbackPhase ?? ''))) return true
+    if (train.stopIdx !== stationIdx) return true
+    let distance = Math.abs(train.pos - s.geo!.km[stationIdx])
+    if (s.line!.loop) distance = Math.min(distance, s.geo!.total - distance)
+    return distance >= TRAIN_LEN + 20
+  })
+}
+
+function approachClear(s: GameState, stationIdx: number, dir: Dir, trainId: string, seconds: number, occupiedPlatform = false, waitingTurnback = false): boolean {
+  const signal = s.signals.entries.find((entry) => entry.stationIdx === stationIdx && entry.dir === dir)
+  // 待入存放线的车本身占着站台时，同向后车已被正常站台占用信号挡住；
+  // 允许它先驶离站台，否则双方会互相等待。不能忽略仍在移动的列车。
+  const waitingOnPlatform = waitingTurnback && s.trains.some((train) => train.id !== trainId &&
+    train.dir === dir && train.stopIdx === stationIdx && train.turnbackPhase === 'platform')
+  const protectedEntry = (manualEntryClosed(s, stationIdx, dir) && stationClearOfOtherTrains(s, stationIdx, trainId)) ||
+    ((occupiedPlatform || waitingOnPlatform) && signal?.aspect === 'red')
+  return nearestApproachSeconds(s, stationIdx, dir, trainId, protectedEntry, waitingTurnback) >= seconds
 }
 
 export function canOperateTurnbackRoute(s: GameState, stationIdx: number): boolean {
@@ -200,15 +233,17 @@ export function canOperateTurnbackRoute(s: GameState, stationIdx: number): boole
       facility.sidingBlock.reservedBy === null &&
       switchAreaClear(s, stationIdx, train.id) &&
       receivingPlatformClear(s, stationIdx, exitDir, train.id) &&
-      nearestApproachSeconds(s, stationIdx, exitDir, train.id, turnbackProtectsEntry(s, stationIdx, exitDir)) >= ENTER_SIDING_CLEAR_SECONDS
+      ([0, 1] as Dir[]).every((dir) => approachClear(s, stationIdx, dir, train.id, ENTER_SIDING_CLEAR_SECONDS, dir === train.dir))
   }
   if (train.turnbackPhase === 'awaiting_out') {
     if (s.clock < (train.servicePlan?.departureAt ?? s.clock) - 50) return false
     const gap = exitGapNeeds(s, train)
+    const allowWaitingTurnback = !stationHasManualClosure(s, stationIdx)
     return facility.sidingBlock.occupiedBy === train.id &&
       switchAreaClear(s, stationIdx, train.id) &&
       receivingPlatformClear(s, stationIdx, train.dir, train.id) &&
-      nearestApproachSeconds(s, stationIdx, train.dir, train.id, true) >= gap.behind &&
+      ([0, 1] as Dir[]).every((dir) => approachClear(s, stationIdx, dir, train.id, gap.behind, false,
+        dir !== train.dir && allowWaitingTurnback)) &&
       nearestAheadSeconds(s, stationIdx, train.dir, train.id) >= gap.ahead
   }
   return false
@@ -429,24 +464,24 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
   if (!train) return '暂无折返任务'
   if (train.hold !== 'none') return '调度扣车未解除'
   if (facility.route?.trainId === train.id) return '进路锁闭，列车正在通过道岔'
-  if (facility.controlMode === 'auto' && s.signals.entries.some((signal) => signal.stationIdx === facility.stationIdx &&
-    signal.dir === train.dir && signal.controlMode === 'closed')) return '人工常闭信号生效，自动进路暂停'
+  if (facility.controlMode === 'auto' && automaticRouteControlBlocked(s, facility)) return '人工常闭信号生效，自动进路暂停'
   if (s.time < train.turnbackReadyAt) return train.turnbackPhase === 'platform' ? '站台清客中' : '存放线换端中'
   if (train.turnbackPhase === 'platform') {
     if (facility.sidingBlock.occupiedBy || facility.sidingBlock.reservedBy) return '等待存放线腾空'
     if (!switchAreaClear(s, facility.stationIdx, train.id)) return '等待道岔区列车出清'
     const exitDir: Dir = train.dir === 0 ? 1 : 0
     if (!receivingPlatformClear(s, facility.stationIdx, exitDir, train.id)) return '等待对向站台腾空'
-    if (nearestApproachSeconds(s, facility.stationIdx, exitDir, train.id,
-      turnbackProtectsEntry(s, facility.stationIdx, exitDir)) < ENTER_SIDING_CLEAR_SECONDS) {
-      return '等待对向列车通过后再办理进路'
+    if (([0, 1] as Dir[]).some((dir) => !approachClear(s, facility.stationIdx, dir, train.id, ENTER_SIDING_CLEAR_SECONDS, dir === train.dir))) {
+      return '等待正线列车通过后再办理进路'
     }
   } else if (train.turnbackPhase === 'awaiting_out') {
     if (s.clock < (train.servicePlan?.departureAt ?? s.clock) - 50) return '等待运行图出线时刻'
     if (!switchAreaClear(s, facility.stationIdx, train.id)) return '等待道岔区列车出清'
     if (!receivingPlatformClear(s, facility.stationIdx, train.dir, train.id)) return '等待对向站台腾空'
     const gap = exitGapNeeds(s, train)
-    if (nearestApproachSeconds(s, facility.stationIdx, train.dir, train.id, true) < gap.behind) {
+    const allowWaitingTurnback = !stationHasManualClosure(s, facility.stationIdx)
+    if (([0, 1] as Dir[]).some((dir) => !approachClear(s, facility.stationIdx, dir, train.id, gap.behind, false,
+      dir !== train.dir && allowWaitingTurnback))) {
       return '等待正线留出间隔'
     }
     if (nearestAheadSeconds(s, facility.stationIdx, train.dir, train.id) < gap.ahead) {
@@ -456,25 +491,18 @@ export function turnbackWaitingReason(s: GameState, facility: TurnbackFacilitySt
   return facility.controlMode === 'manual' ? '条件满足，等待人工办理进路' : '条件满足，将自动办理进路'
 }
 
-export function turnbackProtectsEntry(s: GameState, stationIdx: number, dir: Dir): boolean {
-  const facility = turnbackFacility(s, stationIdx)
-  if (!facility || facility.route) return false
-  const occupant = facility.sidingBlock.occupiedBy
-    ? s.trains.find((train) => train.id === facility.sidingBlock.occupiedBy) : null
-  if (occupant) return occupant.dir === dir
-  return s.trains.some((train) => train.stopIdx === stationIdx && train.turnbackPhase === 'platform' && train.dir !== dir)
-}
-
 export function turnbackLocksSignal(
   s: GameState,
   signalType: 'entry' | 'departure',
   stationIdx: number,
   dir: Dir,
 ): boolean {
-  if (signalType === 'entry' && turnbackProtectsEntry(s, stationIdx, dir)) return true
   return s.turnbacks.some((facility) => {
     if (!facility.route) return false
-    if (stationIdx === facility.stationIdx) return true
+    if (stationIdx === facility.stationIdx) {
+      // 入站信号只保护当前道岔接入的方向；另一方向仍由正线占用和人工控制决定。
+      return signalType === 'departure' || facility.route.dir === dir
+    }
     if (signalType !== 'departure') return false
     const n = s.line!.stations.length
     const previous = (facility.stationIdx - 1 + n) % n

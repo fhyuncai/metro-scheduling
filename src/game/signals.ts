@@ -4,6 +4,7 @@ import {
   TRACK_TRAIN_OFFSET_PX,
   TRACK_TRAIN_PX,
   TRAIN_LEN,
+  TRAIN_MOVE_SCALE,
 } from './constants'
 import {
   blockSignalStopOffset,
@@ -25,7 +26,7 @@ import type {
   TrainState,
 } from './types'
 import { signalFailureAt } from './signalFailure'
-import { turnbackLocksSignal, turnbackProtectsEntry } from './turnbacks'
+import { turnbackLocksSignal } from './turnbacks'
 
 const EPSILON = 0.01
 
@@ -453,6 +454,17 @@ export function departureSignalAspect(s: GameState, stationIdx: number, dir: Dir
   return departureSignal(s, stationIdx, dir)?.aspect ?? 'red'
 }
 
+// 远处过站列车先判断能否通过，不提前预留出站闭塞或占用人工开放一次的授权。
+export function previewDepartureSignalAspect(s: GameState, train: TrainState, stationIdx: number, dir: Dir): SignalAspect {
+  const signal = departureSignal(s, stationIdx, dir)
+  if (!signal || turnbackLocksSignal(s, 'departure', stationIdx, dir)) return 'red'
+  const mode = signal.controlMode ?? 'auto'
+  if (mode === 'closed' || (mode === 'auto' && signalFailureAt(s, stationIdx, dir))) return 'red'
+  if (signal.requestedBy && signal.requestedBy !== train.id) return 'red'
+  if (mode === 'open' || mode === 'once') return 'green'
+  return routeAvailable(s, signal, train.id) ? 'green' : 'red'
+}
+
 export function setSignalControlMode(
   s: GameState,
   signalType: 'entry' | 'departure',
@@ -498,15 +510,13 @@ export function entrySignalAspectForTrain(
 ): SignalAspect {
   const signal = entrySignal(s, stationIdx, dir)
   if (!signal) return 'green'
-  const protectsPlatform = turnbackProtectsEntry(s, stationIdx, dir)
-  if (turnbackLocksSignal(s, 'entry', stationIdx, dir) && !protectsPlatform) return 'red'
   const train = s.trains.find((candidate) => candidate.id === trainId)
   if (train) {
     // 信号已经位于车头后方时，不论它随后转红或退出超驰，都不再控制本列车。
     const distance = signedDistanceFromStation(s, train, stationIdx, dir)
     if (distance >= -entrySignalCrossDistance(s, stationIdx, dir) - EPSILON) return 'green'
   }
-  if (protectsPlatform) return 'red'
+  if (turnbackLocksSignal(s, 'entry', stationIdx, dir)) return 'red'
   if (signal.controlMode === 'open') return 'green'
   if (signal.controlMode === 'once') return !signal.onceFor || signal.onceFor === trainId ? 'green' : 'red'
   if (signal.controlMode === 'closed') return 'red'
@@ -516,18 +526,21 @@ export function entrySignalAspectForTrain(
 
 function stopLimit(distance: number, dt: number, decel: number): number {
   if (distance <= 0) return 0
-  return Math.max(0, Math.min(Math.sqrt(2 * decel * distance), distance / dt))
+  // 位移按 TRAIN_MOVE_SCALE 放大；为下一积分步留余量，避免低速时撞到硬停车边界。
+  const lag = decel * TRAIN_MOVE_SCALE * dt
+  return Math.max(0, -lag + Math.sqrt(lag * lag + 2 * decel * distance))
 }
 
 function blockSignalAllowsTrain(
   signal: BlockSignalState,
   trainId: string,
+  claim = true,
 ): boolean | null {
   if (signal.controlMode === 'closed') return false
   if (signal.controlMode === 'open') return true
   if (signal.controlMode === 'once') {
-    if (!signal.onceFor) signal.onceFor = trainId
-    return signal.onceFor === trainId
+    if (!signal.onceFor && claim) signal.onceFor = trainId
+    return !signal.onceFor || signal.onceFor === trainId
   }
   return null
 }
@@ -583,29 +596,33 @@ export function movementSignalLimit(
 
   if (!ignoreBlocks) {
     const current = blockIndexAt(s, train.pos + (train.dir === 0 ? EPSILON : -EPSILON))
-    let next = train.dir === 0 ? current + 1 : current - 1
+    let block = current
     const boundary = train.dir === 0
       ? Math.min(total, (current + 1) * BLOCK_LEN)
       : current * BLOCK_LEN
-    const distance = train.dir === 0 ? boundary - train.pos : train.pos - boundary
-    if (s.line!.loop) {
-      if (next >= s.geo!.blockCount) next = 0
-      if (next < 0) next = s.geo!.blockCount - 1
-    } else if (next < 0 || next >= s.geo!.blockCount) {
-      next = -1
-    }
-    if (next >= 0) {
+    const firstDistance = train.dir === 0 ? boundary - train.pos : train.pos - boundary
+    const brakingDistance = train.speed * train.speed / (2 * Math.max(1e-6, decel)) +
+      train.speed * dt * TRAIN_MOVE_SCALE + BLOCK_LEN
+    // 高速列车可能需要跨越多个闭塞的制动距离。只预留紧邻的闭塞，远处信号仅预看。
+    for (let ahead = 0; ahead < s.geo!.blockCount - 1; ahead++) {
+      const distance = firstDistance + ahead * BLOCK_LEN
+      if (ahead > 0 && distance > brakingDistance) break
+      let next = train.dir === 0 ? block + 1 : block - 1
+      if (s.line!.loop) {
+        if (next >= s.geo!.blockCount) next = 0
+        if (next < 0) next = s.geo!.blockCount - 1
+      } else if (next < 0 || next >= s.geo!.blockCount) break
       const intervalSignal = s.signals.blockSignals.find((candidate) =>
         candidate.dir === train.dir && candidate.protectedBlockIdx === next,
       )
       // 只有实际设置了区间信号的内部闭塞边界才由这里控制；站界由进、出站
       // 信号单独防护，车站信号的人工模式不会越级授权远处区间信号。
       if (intervalSignal) {
-        const intervalAuthority = blockSignalAllowsTrain(intervalSignal, train.id)
+        const intervalAuthority = blockSignalAllowsTrain(intervalSignal, train.id, ahead === 0)
         const available = blockAvailable(s, train.dir, next, train.id)
         if (intervalAuthority === true || (intervalAuthority !== false && available)) {
           // 人工放行后同一闭塞可能有多车，后车不能抢占前车即将进入的闭塞。
-          if (available && nearestTrainDistance > distance + EPSILON) {
+          if (ahead === 0 && available && nearestTrainDistance > distance + EPSILON) {
             s.signals.blocks[train.dir][next].reservedBy = train.id
           }
         } else {
@@ -622,9 +639,11 @@ export function movementSignalLimit(
             signalSpeedLimit = stopLimit(signalStopDistance, dt, decel)
             stopDistance = signalStopDistance
             speedLimit = signalSpeedLimit
+            break
           }
         }
       }
+      block = next
     }
   }
 

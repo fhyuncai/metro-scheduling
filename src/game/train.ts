@@ -1,5 +1,5 @@
 import { BLOCK_LEN, DECEL, DEPOT_APPROACH, EMERGENCY_DECEL, TIME_SCALE, TRAIN_MOVE_SCALE } from './constants'
-import { assignServicePlan, directionCruise } from './servicePlan'
+import { assignServicePlan, directionCruise, rebaseOriginServicePlan } from './servicePlan'
 import {
   departureSignalStopAdvance,
   stationStopPosition,
@@ -10,6 +10,7 @@ import {
   entrySignalApproachDistance,
   entrySignalAspectForTrain,
   movementSignalLimit,
+  previewDepartureSignalAspect,
   requestDepartureSignal,
   stationSignalLimit,
 } from './signals'
@@ -75,12 +76,9 @@ function requestStationDeparture(
   operations: TrainOperations,
   reason: 'departure' | 'dispatch',
 ) {
-  if (train.servicePlan && !train.servicePlan.started && s.clock < train.servicePlan.departureAt) {
-    train.state = 'dwell'
-    train.speed = 0
-    train.dwellT = 0
-    train.statusNote = '车门已关，等待运行图发车时刻'
-    return true
+  if (train.servicePlan && !train.servicePlan.started && train.stopIdx === train.servicePlan.originIdx &&
+    s.clock < train.servicePlan.departureAt) {
+    rebaseOriginServicePlan(s, train, s.clock, Math.max(0, (s.time - train.lastArrival) * TIME_SCALE))
   }
   if (train.overrideEnabled && train.overrideSignals) {
     operations.leaveStation(train)
@@ -92,7 +90,8 @@ function requestStationDeparture(
     train.state = 'dwell'
     train.speed = 0
     train.dwellT = 0
-    train.statusNote = '发车信号红灯，已联系信号请求发车'
+    train.doorsOpenWhileWaiting = !!train.servicePlan && !train.servicePlan.started && train.stopIdx === train.servicePlan.originIdx
+    train.statusNote = train.doorsOpenWhileWaiting ? '发车信号红灯，车门保持开启等待' : '发车信号红灯，已联系信号请求发车'
     return true
   }
   operations.leaveStation(train)
@@ -103,7 +102,10 @@ function preRequestStationDeparture(s: GameState, train: TrainState) {
   if (train.depotMovement === 'inbound' || (train.overrideEnabled && train.overrideSignals)) return
   const dir = departureDirection(s, train, train.stopIdx)
   const aspect = requestDepartureSignal(s, train, train.stopIdx, dir, 'departure')
-  train.statusNote = aspect === 'green'
+  train.doorsOpenWhileWaiting = aspect === 'red' && !!train.servicePlan && !train.servicePlan.started && train.stopIdx === train.servicePlan.originIdx
+  train.statusNote = train.doorsOpenWhileWaiting
+    ? '发车信号红灯，车门保持开启等待'
+    : aspect === 'green'
     ? '车门已关，等待发车时刻'
     : '车门已关，已联系信号请求发车'
 }
@@ -146,6 +148,11 @@ export function stepTrain(
         train.state = 'held'
         return
       }
+      if (train.doorsOpenWhileWaiting && train.dwellT > 0 &&
+        departureSignalAspect(s, train.stopIdx, departureDirection(s, train, train.stopIdx)) === 'green') {
+        train.doorsOpenWhileWaiting = false
+        train.statusNote = '车门已关，准备发车'
+      }
       // 停站时长按游戏时钟计：20 秒停站在 3× 时钟下约 6.7 秒现实时间。
       const previousDwell = train.dwellT
       train.dwellT -= dt * TIME_SCALE
@@ -173,16 +180,11 @@ export function stepTrain(
       if (
         !depotMovement &&
         pass &&
-        distance <= BLOCK_LEN &&
         !(train.overrideEnabled && train.overrideSignals)
       ) {
-        departureAspect = requestDepartureSignal(
-          s,
-          train,
-          train.nextStopIdx,
-          departureDir,
-          'pass',
-        )
+        departureAspect = distance <= BLOCK_LEN
+          ? requestDepartureSignal(s, train, train.nextStopIdx, departureDir, 'pass')
+          : previewDepartureSignalAspect(s, train, train.nextStopIdx, departureDir)
       }
 
       // The train only combines limits supplied by its plan, signals, dispatch and actual condition.
@@ -197,7 +199,7 @@ export function stepTrain(
           distance - departureSignalStopAdvance(s, train.nextStopIdx, train.dir),
         )
         vmax = Math.min(vmax, stationSignalLimit(departureStopDistance, dt, BRAKE_DECEL))
-        train.statusNote = '过站信号红灯，已联系信号请求通过'
+        train.statusNote = distance <= BLOCK_LEN ? '过站信号红灯，已联系信号请求通过' : '过站信号红灯，准备停车'
       }
       if (entryAspect === 'red') {
         const signalDistance = Math.max(
@@ -443,6 +445,7 @@ export function departNow(
     if (train.servicePlan) train.servicePlan.trip = trip
   }
   train.dwellT = 0
+  train.doorsOpenWhileWaiting = false
   train.statusNote = '调度要求立即关门发车'
   return requestStationDeparture(s, train, operations, 'departure')
 }
