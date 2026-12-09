@@ -14,6 +14,7 @@ import {
   signalLampDistance,
   stationStopPosition,
   trackMetersPerPixel,
+  trainDisplayClearance,
 } from './geometry'
 import type {
   BlockSignalState,
@@ -740,7 +741,8 @@ export function movementSignalLimit(
   }
 
   if (nearestTrainDistance < Infinity) {
-    separationStopDistance = Math.max(0, nearestTrainDistance - TRAIN_LEN - 2)
+    const clearance = Math.max(TRAIN_LEN + 2, trainDisplayClearance(s, aheadTrain!.pos, train.dir))
+    separationStopDistance = Math.max(0, nearestTrainDistance - clearance)
     separationSpeedLimit = stopLimit(separationStopDistance, dt, decel)
     if (stopDistance === null || separationStopDistance < stopDistance) {
       stopDistance = separationStopDistance

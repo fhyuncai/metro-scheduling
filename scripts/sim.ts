@@ -20,6 +20,7 @@ import {
   TRACK_SIGNAL_PX,
   TRACK_STATION_PX,
   TRACK_TRAIN_OFFSET_PX,
+  TRACK_TRAIN_GAP_PX,
   TRACK_TRAIN_PX,
 } from '../src/game/constants'
 import {
@@ -44,6 +45,7 @@ import {
   stationStopPosition,
   trackMetersPerPixel,
   trackSectionPixelSpan,
+  trainDisplayClearance,
 } from '../src/game/geometry'
 import type { GameEvent, GameState, TrainState } from '../src/game/types'
 import { controlActive } from '../src/game/incidents'
@@ -2516,6 +2518,15 @@ function trainsKeepPhysicalLengthApart(): boolean {
           let distance = Math.abs(trains[i].pos - trains[j].pos)
           if (s.line!.loop) distance = Math.min(distance, s.geo!.total - distance)
           if (distance < TRAIN_LEN - 0.5) return false
+          // 同方向图标也要保留可见间隙，尤其是人工放行的同一闭塞。
+          if (distance < (TRACK_TRAIN_PX + TRACK_TRAIN_GAP_PX) * BLOCK_LEN / TRACK_SECTION_PX + 1) {
+            let pixels = Math.abs(displayPosition(s, trains[i].pos) - displayPosition(s, trains[j].pos))
+            if (s.line!.loop) {
+              const total = s.geo!.sectionBlocks.reduce((sum, count) => sum + count * TRACK_SECTION_PX + TRACK_STATION_PX, 0)
+              pixels = Math.min(pixels, total - pixels)
+            }
+            if (pixels < TRACK_TRAIN_PX + TRACK_TRAIN_GAP_PX - 0.01) return false
+          }
         }
       }
     }
@@ -3124,6 +3135,8 @@ function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
   if (redCase.follow.speed !== 0 || redCase.follow.emergencyStop) return false
 
   const greenCase = setup(true)
+  // 绿灯前方突然出现前车，当前速度使常用制动不足以留出安全间隙。
+  greenCase.follow.speed = 26
   const satBefore = greenCase.s.stats.satisfaction
   const safetyBefore = greenCase.s.stats.safety
   let triggeredWhileMoving = false
@@ -3143,6 +3156,113 @@ function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
   greenCase.lead.pos += 1000
   applyAction(greenCase.s, { type: 'releaseEmergencyStop', trainId: greenCase.follow.id })
   return !greenCase.follow.emergencyStop && greenCase.follow.state === 'run'
+}
+
+// 独立按线路图绘制规则计算位置，检查停车距离在屏幕上也不重叠。
+function displayPosition(s: GameState, pos: number): number {
+  const normalized = s.line!.loop ? ((pos % s.geo!.total) + s.geo!.total) % s.geo!.total : pos
+  let meters = 0
+  let pixels = 0
+  for (const count of s.geo!.sectionBlocks) {
+    for (let block = 0; block < count; block++) {
+      const span = TRACK_SECTION_PX + (count === 1 ? TRACK_STATION_PX : block === 0 || block === count - 1 ? TRACK_STATION_PX / 2 : 0)
+      if (normalized < meters + BLOCK_LEN) return pixels + (normalized - meters) * span / BLOCK_LEN
+      pixels += span
+      meters += BLOCK_LEN
+    }
+  }
+  return pixels
+}
+
+function displayClearanceMatchesTrackGeometry(): boolean {
+  for (const lineId of ['1', 'airport', '4']) {
+    const s = initGame({ lineId, scenarioId: 'weekday' })
+    const totalPixels = s.geo!.sectionBlocks.reduce((sum, count) => sum + count * TRACK_SECTION_PX + TRACK_STATION_PX, 0)
+    for (const dir of [0, 1] as const) {
+      const sign = dir === 0 ? 1 : -1
+      for (let block = 0; block < s.geo!.blockCount; block++) {
+        for (const offset of [0, 1, 300, BLOCK_LEN - 1]) {
+          const pos = block * BLOCK_LEN + offset
+          const clearance = trainDisplayClearance(s, pos, dir)
+          const rawBehind = pos - sign * clearance
+          if (!s.line!.loop && (rawBehind < 0 || rawBehind > s.geo!.total)) continue
+          const behind = s.line!.loop ? ((rawBehind % s.geo!.total) + s.geo!.total) % s.geo!.total : rawBehind
+          let gap = sign * (displayPosition(s, pos) - displayPosition(s, behind))
+          if (s.line!.loop) gap = ((gap % totalPixels) + totalPixels) % totalPixels
+          if (Math.abs(gap - TRACK_TRAIN_PX - TRACK_TRAIN_GAP_PX) > 0.001) return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+function emergencyReleaseCanApproachWithoutOverlap(): boolean {
+  for (const lineId of ['airport', '4']) {
+    for (const dir of [0, 1] as const) {
+      for (const boundary of [false, true]) {
+        const s = initGame({ lineId, scenarioId: 'weekday' })
+        s.eventCooldownUntil = Infinity
+        s.depots.forEach((depot) => { depot.ready = [] })
+        const follow = s.trains[0]
+        const lead = structuredClone(follow)
+        lead.id = `${follow.id}-ahead`
+        lead.num += 100
+        s.trains = [lead, follow]
+        const sign = dir === 0 ? 1 : -1
+        const leadPos = s.line!.loop
+          ? boundary ? (dir === 0 ? 100 : s.geo!.total - 100) : s.geo!.km[3] + 300
+          : s.geo!.km[1] + 6 * BLOCK_LEN + (boundary ? 40 : 400)
+        const clearance = trainDisplayClearance(s, leadPos, dir)
+        const rawPos = leadPos - sign * (clearance + 200)
+        const startPos = s.line!.loop ? ((rawPos % s.geo!.total) + s.geo!.total) % s.geo!.total : rawPos
+        Object.assign(follow, {
+          dir, pos: startPos, speed: 0, state: 'held', depotMovement: null, hold: 'none', heldUntil: 0,
+          emergencyStop: true, overrideEnabled: true, overrideSignals: true, overrideSpeed: 80 / 3.6, toDepot: false,
+          stopIdx: s.line!.loop ? (dir === 0 ? s.stations.length - 1 : 0) : (dir === 0 ? 1 : 2),
+          nextStopIdx: s.line!.loop ? (dir === 0 ? 0 : s.stations.length - 1) : (dir === 0 ? 2 : 1),
+          servicePlan: null, skip: false,
+        })
+        Object.assign(lead, {
+          dir, pos: leadPos, speed: 0, state: 'held', depotMovement: null,
+          hold: 'now', heldUntil: Infinity, emergencyStop: false, servicePlan: null,
+        })
+        const totalPixels = s.geo!.sectionBlocks.reduce((sum, count) => sum + count * TRACK_SECTION_PX + TRACK_STATION_PX, 0)
+        const pixelGap = () => {
+          let distance = sign * (displayPosition(s, lead.pos) - displayPosition(s, follow.pos))
+          if (s.line!.loop) distance = ((distance % totalPixels) + totalPixels) % totalPixels
+          return distance
+        }
+        const safety = s.stats.safety
+        applyAction(s, { type: 'releaseEmergencyStop', trainId: follow.id })
+        if (follow.emergencyStop || follow.state !== 'run') return false
+        for (let i = 0; i < 500; i++) {
+          const previousSpeed = follow.speed
+          stepSimulation(s, 0.1)
+          if (previousSpeed - follow.speed > DECEL * 0.1 + 0.02) return false
+          if (follow.emergencyStop || pixelGap() < TRACK_TRAIN_PX + TRACK_TRAIN_GAP_PX - 0.01) return false
+        }
+        const traveled = s.line!.loop
+          ? ((sign * (follow.pos - startPos) % s.geo!.total) + s.geo!.total) % s.geo!.total
+          : sign * (follow.pos - startPos)
+        if (traveled < 190 || follow.speed > 0.05 || pixelGap() > TRACK_TRAIN_PX + TRACK_TRAIN_GAP_PX + 1 || s.stats.safety !== safety) return false
+        const priorPos = follow.pos
+        const nextLeadPos = lead.pos + sign * 100
+        lead.pos = s.line!.loop ? ((nextLeadPos % s.geo!.total) + s.geo!.total) % s.geo!.total : nextLeadPos
+        for (let i = 0; i < 300; i++) {
+          const previousSpeed = follow.speed
+          stepSimulation(s, 0.1)
+          if (previousSpeed - follow.speed > DECEL * 0.1 + 0.02) return false
+          if (follow.emergencyStop || pixelGap() < TRACK_TRAIN_PX + TRACK_TRAIN_GAP_PX - 0.01) return false
+        }
+        const moved = s.line!.loop
+          ? ((sign * (follow.pos - priorPos) % s.geo!.total) + s.geo!.total) % s.geo!.total
+          : sign * (follow.pos - priorPos)
+        if (moved < 50 || follow.speed > 0.05 || pixelGap() > TRACK_TRAIN_PX + TRACK_TRAIN_GAP_PX + 1) return false
+      }
+    }
+  }
+  return true
 }
 
 function directionCruiseDefaultsAndChangesSpeed(): boolean {
@@ -3304,6 +3424,8 @@ check(directionCruiseDefaultsAndChangesSpeed(), '上行或下行运行速度默�
 check(heldBetweenStationsReturnsCleanlyAtClosing(), '区间故障或扣停列车在收班下线时应继续向前清客回库，不得在区间原地停靠锁死后车')
 check(manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(), '手动紧急停车应以最大减速度制动并降低乘客体验，完全停稳后才可解除')
 check(aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(), '绿灯目视发现前车风险时应触发紧急停车，信号红灯常规停车不应触发')
+check(displayClearanceMatchesTrackGeometry(), '跟车间隙与各线路图上实际绘制尺寸和闭塞边界一致')
+check(emergencyReleaseCanApproachWithoutOverlap(), '解除紧急制动后可接近前车，并按线路图尺寸保留间隙停车')
 check(sectionalPlansSurvivePeakChanges(), '车不够时折返点以内间隔短于全程配车，已发出班次在间隔变化后仍按原计划评价')
 check(terminalReusesVehicleAndReturnsAtClosing(), '全程车应在终点回库，整备后按计划再次出库，收班时回库')
 check(automaticTurnbackRespectsManualControl(), '计划折返自动办理，人工模式和常闭信号应暂停自动进路，待办准确反映条件')

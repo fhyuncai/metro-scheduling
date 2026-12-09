@@ -38,6 +38,8 @@ export const MAX_DWELL = 60
 export const TRACK_STATION_PX = 50
 export const TRACK_SECTION_PX = 58
 export const TRACK_TRAIN_PX = 38
+// 相邻列车在示意图上保留少量空隙，避免车体和紧急停车描边重叠。
+export const TRACK_TRAIN_GAP_PX = 6
 export const TRACK_TRAIN_OFFSET_PX = 6
 export const TRACK_SIGNAL_PX = 8
 

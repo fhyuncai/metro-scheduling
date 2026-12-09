@@ -293,16 +293,15 @@ export function stepTrain(
       if (!train.emergencyStop && blockSignal.separationSpeedLimit !== null && blockSignal.separationStopDistance !== null) {
         const aheadStop = blockSignal.separationStopDistance
         const aheadLimit = blockSignal.separationSpeedLimit
-        const closingStep = train.speed * dt * TRAIN_MOVE_SCALE
-        const closingOnAhead =
-          train.speed > (blockSignal.aheadTrainSpeed ?? 0) + 0.1 ||
-          aheadStop <= closingStep + 0.5
+        const aheadSpeed = blockSignal.aheadTrainSpeed ?? 0
+        const relativeSpeed = Math.max(0, train.speed - aheadSpeed)
+        const normalStoppingDistance = relativeSpeed * relativeSpeed * TRAIN_MOVE_SCALE / (2 * DECEL)
+        const nextClosingStep = Math.max(0, train.speed - DECEL * dt - aheadSpeed) * dt * TRAIN_MOVE_SCALE
         if (
           minRedStop > aheadStop &&
           aheadLimit < nonAheadVmax &&
-          train.speed > 0.2 &&
-          closingOnAhead &&
-          (train.speed >= aheadLimit - 1e-3 || closingStep >= aheadStop)
+          relativeSpeed > 0.2 &&
+          (normalStoppingDistance > aheadStop + relativeSpeed * dt * TRAIN_MOVE_SCALE / 2 + 1 || nextClosingStep > aheadStop)
         ) {
           operations.triggerEmergencyStop(train, blockSignal.aheadTrainNum ?? undefined)
         }
