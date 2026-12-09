@@ -8,8 +8,11 @@ import {
 } from './constants'
 import {
   blockSignalStopOffset,
+  blockSignalCrossOffset,
+  departureSignalStopAdvance,
   entrySignalCrossDistance,
   signalLampDistance,
+  stationStopPosition,
   trackMetersPerPixel,
 } from './geometry'
 import type {
@@ -21,6 +24,7 @@ import type {
   LineGeometry,
   SignalAspect,
   SignalControlMode,
+  SignalRef,
   SignalRequestReason,
   SignalSystemState,
   TrainState,
@@ -545,6 +549,93 @@ function blockSignalAllowsTrain(
   return null
 }
 
+interface LocatedSignal {
+  ref: SignalRef
+  orderPosition: number
+  crossingPosition: number
+}
+
+export function signalRefKey(ref: SignalRef): string {
+  return ref.type === 'block'
+    ? `block:${ref.sectionIdx}:${ref.boundaryIdx}:${ref.dir}`
+    : `${ref.type}:${ref.stationIdx}:${ref.dir}`
+}
+
+// 统一排列该方向的入站、出站和区间信号，供越灯检测与相邻信号防护使用。
+function signalLocations(s: GameState, dir: Dir): LocatedSignal[] {
+  const sign = dir === 0 ? 1 : -1
+  const normalize = (pos: number) => s.line!.loop ? ((pos % s.geo!.total) + s.geo!.total) % s.geo!.total : pos
+  const entries: LocatedSignal[] = s.signals.entries.filter((signal) => signal.dir === dir).map((signal) => ({
+    ref: { type: 'entry', stationIdx: signal.stationIdx, dir },
+    orderPosition: normalize(s.geo!.km[signal.stationIdx] - sign * EPSILON),
+    crossingPosition: normalize(s.geo!.km[signal.stationIdx] - sign * entrySignalCrossDistance(s, signal.stationIdx, dir)),
+  }))
+  const departures: LocatedSignal[] = s.signals.departures.filter((signal) => signal.dir === dir).map((signal) => ({
+    ref: { type: 'departure', stationIdx: signal.stationIdx, dir },
+    orderPosition: normalize(s.geo!.km[signal.stationIdx] + sign * EPSILON),
+    crossingPosition: normalize(stationStopPosition(s, signal.stationIdx, dir) - sign *
+      departureSignalStopAdvance(s, signal.stationIdx, dir) + sign * signalLampDistance(s, signal.stationIdx, dir)),
+  }))
+  const blocks: LocatedSignal[] = s.signals.blockSignals.filter((signal) => signal.dir === dir).map((signal) => {
+    const boundary = (dir === 0 ? signal.protectedBlockIdx : signal.protectedBlockIdx + 1) * BLOCK_LEN
+    return {
+      ref: { type: 'block', sectionIdx: signal.sectionIdx, boundaryIdx: signal.boundaryIdx, dir },
+      orderPosition: normalize(boundary),
+      crossingPosition: normalize(boundary - sign * blockSignalCrossOffset(s, signal.sectionIdx, signal.boundaryIdx, dir)),
+    }
+  })
+  return [...entries, ...departures, ...blocks].sort((a, b) => sign * (a.orderPosition - b.orderPosition))
+}
+
+function signalIsRedForTrain(s: GameState, ref: SignalRef, train: TrainState): boolean {
+  if (ref.type === 'entry') {
+    const signal = entrySignal(s, ref.stationIdx, ref.dir)
+    if (!signal || turnbackLocksSignal(s, 'entry', ref.stationIdx, ref.dir)) return !!signal
+    if (signal.controlMode === 'closed') return true
+    if (signal.controlMode === 'open') return false
+    if (signal.controlMode === 'once') return !!signal.onceFor && signal.onceFor !== train.id
+    return entryBlockLocked(s, ref.stationIdx, ref.dir, train.id)
+  }
+  if (ref.type === 'departure') {
+    const signal = departureSignal(s, ref.stationIdx, ref.dir)
+    return !!signal && (signal.aspect === 'red' || (!!signal.requestedBy && signal.requestedBy !== train.id))
+  }
+  const signal = blockSignal(s, ref.sectionIdx, ref.boundaryIdx, ref.dir)
+  if (!signal) return false
+  const authority = blockSignalAllowsTrain(signal, train.id, false)
+  return authority === false || (authority === null && !blockAvailable(s, ref.dir, signal.protectedBlockIdx, train.id))
+}
+
+// 只在紧急制动时调用。越过真实信号位置才算越灯，而不是越过留出的停车余量。
+export function redSignalsCrossed(s: GameState, train: TrainState, advance: number): SignalRef[] {
+  if (advance <= 0 || train.depotMovement !== null || (train.overrideEnabled && train.overrideSignals)) return []
+  const sign = train.dir === 0 ? 1 : -1
+  return signalLocations(s, train.dir).flatMap(({ ref, crossingPosition }) => {
+    let distance = sign * (crossingPosition - train.pos)
+    if (s.line!.loop) distance = ((distance % s.geo!.total) + s.geo!.total) % s.geo!.total
+    return distance >= -EPSILON && distance <= advance + EPSILON && signalIsRedForTrain(s, ref, train) ? [ref] : []
+  })
+}
+
+// 越灯后同向相邻三架信号常闭；不设置事件级自动恢复，允许调度逐架修改。
+export function closeOverrunSignals(s: GameState, ref: SignalRef): SignalRef[] {
+  const signals = signalLocations(s, ref.dir)
+  const index = signals.findIndex((item) => signalRefKey(item.ref) === signalRefKey(ref))
+  if (index < 0) return []
+  const refs: SignalRef[] = []
+  for (const offset of [-1, 0, 1]) {
+    let i = index + offset
+    if (s.line!.loop) i = (i + signals.length) % signals.length
+    if (i < 0 || i >= signals.length) continue
+    const target = signals[i].ref
+    if (refs.some((item) => signalRefKey(item) === signalRefKey(target))) continue
+    if (target.type === 'block') setBlockSignalControlMode(s, target.sectionIdx, target.boundaryIdx, target.dir, 'closed')
+    else setSignalControlMode(s, target.type, target.stationIdx, target.dir, 'closed')
+    refs.push(target)
+  }
+  return refs
+}
+
 export function movementSignalLimit(
   s: GameState,
   train: TrainState,
@@ -634,7 +725,8 @@ export function movementSignalLimit(
           )
           const remaining = distance - offset
           // 停车点仍在前方时，停在灯的近端。已越过停车点的列车继续服从前方信号和车距限制。
-          if (remaining > -0.5) {
+          const toSignal = distance - blockSignalCrossOffset(s, intervalSignal.sectionIdx, intervalSignal.boundaryIdx, train.dir)
+          if (remaining > -0.5 || toSignal >= -EPSILON) {
             signalStopDistance = Math.max(0, remaining)
             signalSpeedLimit = stopLimit(signalStopDistance, dt, decel)
             stopDistance = signalStopDistance

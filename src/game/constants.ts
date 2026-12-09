@@ -5,6 +5,12 @@ export const SHIFT_END = 22 * 3600 + 30 * 60
 export const ACCEL = 1.1
 export const DECEL = 1.3
 export const EMERGENCY_DECEL = 3.9
+// 安全和服务质量扣分均以一次实际发生的事件或运营时钟计。
+export const EMERGENCY_BRAKE_SAFETY_PENALTY = 3
+export const SIGNAL_OVERRUN_SAFETY_PENALTY = 10
+export const ARRIVAL_DELAY_GRACE_SECONDS = 60
+export const SERVICE_GAP_INITIAL_PENALTY = 5
+export const SERVICE_GAP_PENALTY_PER_MINUTE = 3
 export const DEFAULT_SPACING_KM = 1.6
 // 停站与乘降时长均以游戏秒为单位。终点站与普通站相同。
 // 数值比原 30/45/60 各少 10 秒，并取 0.6 秒仿真步长的整数倍，避免每站积下晚点。

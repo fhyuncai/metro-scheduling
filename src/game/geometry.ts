@@ -48,6 +48,13 @@ export function blockSignalStopOffset(
   return stopPixels * BLOCK_LEN / approachPixels
 }
 
+// 列车车头越过区间信号机的中心位置；正常停车点比它再退一个灯径。
+export function blockSignalCrossOffset(s: GameState, sectionIdx: number, boundaryIdx: number, dir: Dir): number {
+  const stopPixels = TRACK_SIGNAL_PX + TRACK_TRAIN_PX / 2 + TRACK_TRAIN_OFFSET_PX
+  return blockSignalStopOffset(s, sectionIdx, boundaryIdx, dir) *
+    (TRACK_TRAIN_PX / 2 + TRACK_TRAIN_OFFSET_PX) / stopPixels
+}
+
 // 列车中心到入站信号越过点的距离：此时车头恰好经过信号灯。
 export function entrySignalCrossDistance(s: GameState, stationIdx = 0, dir: Dir = 0): number {
   return (

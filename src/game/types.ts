@@ -74,6 +74,7 @@ export interface TrainState {
   hold: 'none' | 'next' | 'now'
   heldUntil: number
   emergencyStop: boolean
+  emergencyPassedSignals?: string[]
   departAt: number
   lastArrival: number
   boardingCredit: number
@@ -227,6 +228,11 @@ export type SignalAspect = 'red' | 'green'
 export type SignalRequestReason = 'departure' | 'pass' | 'dispatch'
 export type SignalControlMode = 'auto' | 'once' | 'open' | 'closed'
 
+export type SignalRef =
+  | { type: 'entry'; stationIdx: number; dir: Dir }
+  | { type: 'departure'; stationIdx: number; dir: Dir }
+  | { type: 'block'; sectionIdx: number; boundaryIdx: number; dir: Dir }
+
 // 发车间隔策略：默认按场景时刻表；平峰/高峰/不间断为固定间隔覆盖。
 export type HeadwayStrategy = 'default' | 'offpeak' | 'peak' | 'continuous'
 
@@ -369,6 +375,7 @@ export interface GameState {
   stations: StationState[]
   // 各站各方向开始聚集候车乘客的时刻（游戏时钟）：首班车预计到达前约 20 分钟开站。
   demandOpenAt: [number, number][]
+  firstServiceExpectedAt?: [number, number][]
   slowZones: SlowZone[]
   events: GameEvent[]
   eventSeq: number
@@ -396,6 +403,7 @@ export interface GameState {
   signalFocus?: { stationIdx: number; dir: Dir; sequence: number }
   controlFocus?: { kind: 'signal' | 'train' | 'station' | 'depot'; id: string; sequence: number }
   crowdNoticeAt?: number
+  severeServiceGap?: boolean
 }
 
 export type Action =

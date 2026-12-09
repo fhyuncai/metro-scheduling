@@ -7,12 +7,14 @@ import type {
   IncidentControl,
   LineGeometry,
   StationState,
+  SignalRef,
   TrainState,
 } from './types'
 import {
   ALIGHT_BASE,
   ALIGHT_HUB,
   ALIGHT_RATE,
+  ARRIVAL_DELAY_GRACE_SECONDS,
   BASE_DWELL,
   BLOCK_LEN,
   BOARD_RATE,
@@ -23,6 +25,7 @@ import {
   DEPOT_APPROACH,
   EVENT_COOLDOWN_S,
   EVENT_INITIAL_DELAY,
+  EMERGENCY_BRAKE_SAFETY_PENALTY,
   HUB_TRANSFERS,
   INTERCHANGE_DWELL,
   MAX_DWELL,
@@ -30,6 +33,9 @@ import {
   MAX_SUBSTEP,
   MEDICAL_DWELL,
   SHIFT_END,
+  SIGNAL_OVERRUN_SAFETY_PENALTY,
+  SERVICE_GAP_INITIAL_PENALTY,
+  SERVICE_GAP_PENALTY_PER_MINUTE,
   SKIP_DWELL,
   TERMINUS_DWELL,
   TIME_SCALE,
@@ -50,6 +56,7 @@ import type { EventDef, EventTarget, GameEvent } from './types'
 import {
   canDispatchFromStation,
   cancelSignalRequests,
+  closeOverrunSignals,
   createSignalSystem,
   setBlockSignalControlMode,
   setSignalControlMode,
@@ -81,6 +88,7 @@ import {
   previewDepotDispatch,
   rebaseOriginServicePlan,
   selectScheduledTurnback,
+  sectionHeadwayMin,
   shortTurnDirAndTarget,
 } from './servicePlan'
 import { seedOpeningService } from './opening'
@@ -241,6 +249,9 @@ export function initGame(cfg: GameConfig): GameState {
   // 各班次都从同一张 5:20 运行图布车，再快进到该班次的开始时刻。
   seedOpeningService(s)
   s.demandOpenAt = computeDemandOpenAt(s)
+  s.firstServiceExpectedAt = s.demandOpenAt.map(([first, second]) => [
+    Math.max(s.clock, first + 20 * 60), Math.max(s.clock, second + 20 * 60),
+  ])
   syncFleet(s)
   syncSignalSystem(s)
 
@@ -405,6 +416,12 @@ function recordStationArrival(s: GameState, t: TrainState, i: number) {
   const prev = st.lastArrival[t.dir]
   const planAt = plannedArrivalAt(t, i)
   const previousPlanAt = st.lastPlannedArrival[t.dir]
+  const delaySeconds = planAt !== null
+    ? s.clock - planAt
+    : prev > 0 ? (s.time - prev) * TIME_SCALE - sectionHeadwayMin(s, i, t.dir) * 60 : 0
+  if (delaySeconds > ARRIVAL_DELAY_GRACE_SECONDS) {
+    s.stats.satisfaction = Math.max(0, s.stats.satisfaction - Math.min(4, (delaySeconds - ARRIVAL_DELAY_GRACE_SECONDS) / 120))
+  }
   if (prev > 0) {
     const gapMin = (s.time - prev) * TIME_SCALE / 60
     st.lastHeadway[t.dir] = gapMin
@@ -665,9 +682,11 @@ function passStation(s: GameState, t: TrainState) {
         : '跳停通过'
 }
 
-function activateEmergencyStop(s: GameState, t: TrainState, aheadTrainNum?: number) {
+function activateEmergencyStop(s: GameState, t: TrainState, aheadTrainNum?: number, signalRisk = false) {
   if (t.emergencyStop || t.state === 'out' || t.state === 'turnback') return
   t.emergencyStop = true
+  t.emergencyPassedSignals = []
+  s.stats.safety = Math.max(0, s.stats.safety - EMERGENCY_BRAKE_SAFETY_PENALTY)
   const penalty = t.pax > 0 ? 4 : 2
   s.stats.satisfaction = Math.max(0, s.stats.satisfaction - penalty)
   const alreadyStopped = t.state !== 'run' || t.speed <= 1e-6
@@ -680,15 +699,46 @@ function activateEmergencyStop(s: GameState, t: TrainState, aheadTrainNum?: numb
   } else {
     t.statusNote = aheadTrainNum !== undefined
       ? `前方目视风险（#${aheadTrainNum}），紧急制动中`
-      : '紧急制动中'
+      : signalRisk ? '前方信号红灯，紧急制动中' : '紧急制动中'
   }
   addLog(
     s,
     aheadTrainNum !== undefined
       ? `${t.num}号列车前方信号开放，目视到#${aheadTrainNum}列车触发紧急停车`
-      : `${t.num}号列车触发紧急停车`,
-    aheadTrainNum !== undefined ? 'danger' : 'warn',
+      : signalRisk ? `${t.num}号列车前方信号突变红灯，触发紧急制动` : `${t.num}号列车触发紧急停车`,
+    aheadTrainNum !== undefined || signalRisk ? 'danger' : 'warn',
   )
+}
+
+function signalLabel(s: GameState, signal: SignalRef): string {
+  if (signal.type !== 'block') {
+    return `${s.line!.stations[signal.stationIdx].name}${signal.type === 'entry' ? '入站' : '出站'}信号`
+  }
+  const start = s.line!.stations[signal.sectionIdx].name
+  const end = s.line!.stations[(signal.sectionIdx + 1) % s.stations.length].name
+  const number = signal.dir === 0 ? signal.boundaryIdx + 1 : s.geo!.sectionBlocks[signal.sectionIdx] - signal.boundaryIdx - 1
+  return `${start}—${end}区间第${number}架信号`
+}
+
+function signalOverrun(s: GameState, train: TrainState, signal: SignalRef) {
+  const protectedSignals = closeOverrunSignals(s, signal)
+  takeOverControls(s, (control) => control.kind === 'signal' && protectedSignals.some((ref) =>
+    ref.type !== 'block' && ref.type === control.signalType && ref.stationIdx === control.stationIdx && ref.dir === control.dir,
+  ))
+  s.stats.safety = Math.max(0, s.stats.safety - SIGNAL_OVERRUN_SAFETY_PENALTY)
+  const label = signalLabel(s, signal)
+  const event: GameEvent = {
+    id: `ev${s.eventSeq++}`,
+    defId: 'signalEmergency',
+    title: '信号越灯紧急事件',
+    desc: `${train.num}号列车在${train.dir === 0 ? '下行' : '上行'}越过${label}；已将${protectedSignals.map((ref) => signalLabel(s, ref)).join('、')}设为常闭。`,
+    target: { trainId: train.id },
+    timeoutAt: s.time,
+    answered: true,
+    level: 'major',
+  }
+  recordEvent(s, event, '请在对应信号逐个手动恢复')
+  addLog(s, `${train.num}号列车越过${label}，相邻信号已常闭`, 'danger')
 }
 
 function trainOperations(s: GameState) {
@@ -703,8 +753,9 @@ function trainOperations(s: GameState) {
     enterDepot: (train: TrainState) => enterDepot(s, train),
     shouldPassStation: (train: TrainState) => shouldPassStation(s, train),
     zoneLimitAt: (pos: number) => zoneLimitAt(s, pos),
-    triggerEmergencyStop: (train: TrainState, aheadTrainNum?: number) =>
-      activateEmergencyStop(s, train, aheadTrainNum),
+    triggerEmergencyStop: (train: TrainState, aheadTrainNum?: number, signalRisk?: boolean) =>
+      activateEmergencyStop(s, train, aheadTrainNum, signalRisk),
+    signalOverrun: (train: TrainState, signal: SignalRef) => signalOverrun(s, train, signal),
     addLog: (text: string, kind: 'info' | 'warn' | 'danger' | 'ok') => addLog(s, text, kind),
   }
 }
@@ -1172,7 +1223,7 @@ function stepScore(s: GameState, dt: number) {
   const avgWait =
     st.boardTotal > 0 ? st.waitTotal / st.boardTotal : 0
   const target = 100 - Math.max(0, avgWait - 3.5) * 9
-  st.satisfaction += (target - st.satisfaction) * Math.min(1, dt / 240)
+  const satisfactionRecovery = (target - st.satisfaction) * Math.min(1, dt / 240)
   for (let i = 0; i < s.stations.length; i++) {
     const w = s.stations[i].wait[0] + s.stations[i].wait[1]
     if (w > crowdThreshold(s, i) * 1.15) {
@@ -1184,6 +1235,30 @@ function stepScore(s: GameState, dt: number) {
       st.satisfaction -= (0.8 * dt) / 60
     }
   }
+  let severeServiceGap = false
+  if (s.clock <= s.endAt) {
+    for (let i = 0; i < s.stations.length && !severeServiceGap; i++) {
+      for (const dir of [0, 1] as Dir[]) {
+        if (!s.line!.loop && ((i === 0 && dir === 1) || (i === s.stations.length - 1 && dir === 0))) continue
+        const previousArrival = s.stations[i].lastArrival[dir]
+        if (s.clock < (s.demandOpenAt[i]?.[dir] ?? 0)) continue
+        const firstExpected = s.firstServiceExpectedAt?.[i]?.[dir] ?? (s.demandOpenAt[i]?.[dir] ?? s.clock) + 20 * 60
+        const elapsed = previousArrival < 0 ? s.clock - firstExpected : (s.time - previousArrival) * TIME_SCALE
+        // 两倍间隔至少两分钟，尚未接近阈值时无需推算该站交路间隔。
+        if (elapsed <= 120) continue
+        if (elapsed > 2 * sectionHeadwayMin(s, i, dir) * 60) {
+          severeServiceGap = true
+          break
+        }
+      }
+    }
+  }
+  if (severeServiceGap) {
+    if (!s.severeServiceGap) st.satisfaction -= SERVICE_GAP_INITIAL_PENALTY
+    st.satisfaction -= SERVICE_GAP_PENALTY_PER_MINUTE * dt * TIME_SCALE / 60
+    st.satisfaction += Math.min(0, satisfactionRecovery)
+  } else st.satisfaction += satisfactionRecovery
+  s.severeServiceGap = severeServiceGap
   st.satisfaction = clamp(st.satisfaction, 0, 100)
   st.safety = clamp(st.safety, 0, 100)
 }

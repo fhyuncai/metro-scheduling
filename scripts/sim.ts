@@ -3,6 +3,9 @@ import { LINES } from '../src/game/data'
 import {
   BLOCK_LEN,
   DECEL,
+  EMERGENCY_DECEL,
+  EMERGENCY_BRAKE_SAFETY_PENALTY,
+  SIGNAL_OVERRUN_SAFETY_PENALTY,
   DEPOT_APPROACH,
   MAX_DWELL,
   MAX_SUBSTEP,
@@ -22,6 +25,7 @@ import {
 import {
   blockIndexAt,
   blockSignal,
+  closeOverrunSignals,
   departureSignalAspect,
   movementSignalLimit,
   entrySignalAspect,
@@ -33,6 +37,7 @@ import { demandFactor, effectiveDepotHeadwayMin, headwayMin, offPeakDemandScale,
 import { EVENT_DEFS } from '../src/game/events'
 import {
   blockSignalStopOffset,
+  blockSignalCrossOffset,
   departureSignalStopAdvance,
   entrySignalCrossDistance,
   signalLampDistance,
@@ -622,6 +627,178 @@ function highSpeedTrainBrakesForDistantRedSignals(): boolean {
     }
   }
   return true
+}
+
+function suddenRedSignalUsesEmergencyBraking(): boolean {
+  for (const dir of [0, 1] as const) {
+    for (const distanceToStop of [1000, 10]) {
+      const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+      s.eventCooldownUntil = Infinity
+      s.depots.forEach((depot) => { depot.ready = [] })
+      const train = s.trains[0]
+      s.trains = [train]
+      const sectionIdx = 1
+      const boundaryIdx = 8
+      const signal = blockSignal(s, sectionIdx, boundaryIdx, dir)!
+      const boundary = (dir === 0 ? signal.protectedBlockIdx : signal.protectedBlockIdx + 1) * BLOCK_LEN
+      const sign = dir === 0 ? 1 : -1
+      const stop = boundary - sign * blockSignalStopOffset(s, sectionIdx, boundaryIdx, dir)
+      const crossing = boundary - sign * blockSignalCrossOffset(s, sectionIdx, boundaryIdx, dir)
+      Object.assign(train, {
+        dir, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+        toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+        stopIdx: dir === 0 ? sectionIdx : sectionIdx + 1, nextStopIdx: dir === 0 ? sectionIdx + 1 : sectionIdx,
+        pos: stop - sign * distanceToStop, speed: 160 / 3.6, skip: false,
+      })
+      const safety = s.stats.safety
+      applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx, dir, mode: 'closed' })
+      stepSimulation(s, 0.1)
+      if (!train.emergencyStop || Math.abs(train.speed - (160 / 3.6 - EMERGENCY_DECEL * 0.1)) > 0.01 ||
+        s.stats.safety !== safety - EMERGENCY_BRAKE_SAFETY_PENALTY) return false
+      for (let i = 0; i < 300 && train.speed > 0; i++) {
+        const before = train.speed
+        stepSimulation(s, 0.1)
+        if (before - train.speed > EMERGENCY_DECEL * 0.1 + 0.01) return false
+      }
+      if (train.state !== 'held' || train.speed !== 0) return false
+      const events = s.eventLog.filter((event) => event.defId === 'signalEmergency')
+      if (distanceToStop === 1000) {
+        if ((train.pos - crossing) * sign >= 0 || events.length !== 0 || s.stats.safety !== safety - EMERGENCY_BRAKE_SAFETY_PENALTY) return false
+      } else {
+        if ((train.pos - crossing) * sign <= 0 || events.length !== 1 || s.modal ||
+          s.stats.safety !== safety - EMERGENCY_BRAKE_SAFETY_PENALTY - SIGNAL_OVERRUN_SAFETY_PENALTY) return false
+        for (const idx of [7, 8, 9]) {
+          if (blockSignal(s, sectionIdx, idx, dir)!.controlMode !== 'closed') return false
+          applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx: idx, dir, mode: 'auto' })
+        }
+        stepSimulation(s, 0.2)
+        if ([7, 8, 9].some((idx) => blockSignal(s, sectionIdx, idx, dir)!.controlMode !== 'auto')) return false
+      }
+    }
+  }
+  // 极低速刚好越过停车余量时也不能把尚有的速度瞬间清零。
+  const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+  s.depots.forEach((depot) => { depot.ready = [] })
+  const train = s.trains[0]
+  s.trains = [train]
+  const signal = blockSignal(s, 1, 8, 0)!
+  const stop = signal.protectedBlockIdx * BLOCK_LEN - blockSignalStopOffset(s, 1, 8, 0)
+  Object.assign(train, {
+    dir: 0, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+    toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+    stopIdx: 1, nextStopIdx: 2, pos: stop - 0.05, speed: 1, skip: false,
+  })
+  applyAction(s, { type: 'setBlockSignalMode', sectionIdx: 1, boundaryIdx: 8, dir: 0, mode: 'closed' })
+  stepSimulation(s, 0.1)
+  if (!train.emergencyStop || Math.abs(train.speed - (1 - EMERGENCY_DECEL * 0.1)) > 0.001) return false
+  return true
+}
+
+function stationSignalOverrunsProtectAdjacentSignals(): boolean {
+  for (const dir of [0, 1] as const) {
+    for (const type of ['entry', 'departure'] as const) {
+      const s = initGame({ lineId: 'airport', scenarioId: 'weekday' })
+      s.eventCooldownUntil = Infinity
+      s.depots.forEach((depot) => { depot.ready = [] })
+      const train = s.trains[0]
+      s.trains = [train]
+      const stationIdx = 2
+      const sign = dir === 0 ? 1 : -1
+      const stop = stationStopPosition(s, stationIdx, dir) - sign * (type === 'entry'
+        ? entrySignalCrossDistance(s, stationIdx, dir)
+        : departureSignalStopAdvance(s, stationIdx, dir))
+      Object.assign(train, {
+        dir, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+        toDepot: false, overrideEnabled: false, manualVmax: null, servicePlan: null,
+        stopIdx: stationIdx - sign, nextStopIdx: stationIdx,
+        pos: stop - sign * 10, speed: 160 / 3.6, skip: type === 'departure',
+      })
+      applyAction(s, { type: 'setSignalMode', signalType: type, stationIdx, dir, mode: 'closed' })
+      for (let i = 0; i < 100 && !s.eventLog.some((event) => event.defId === 'signalEmergency'); i++) stepSimulation(s, 0.1)
+      if (!train.emergencyStop || !s.eventLog.some((event) => event.defId === 'signalEmergency') || s.events.length || s.modal) return false
+      const entry = s.signals.entries.find((signal) => signal.stationIdx === stationIdx && signal.dir === dir)!
+      const departure = s.signals.departures.find((signal) => signal.stationIdx === stationIdx && signal.dir === dir)!
+      const sectionIdx = type === 'entry' ? (dir === 0 ? stationIdx - 1 : stationIdx) : (dir === 0 ? stationIdx : stationIdx - 1)
+      const boundaryIdx = (type === 'entry') === (dir === 0) ? s.geo!.sectionBlocks[sectionIdx] - 2 : 0
+      const adjacent = blockSignal(s, sectionIdx, boundaryIdx, dir)!
+      if (entry.controlMode !== 'closed' || departure.controlMode !== 'closed' || adjacent.controlMode !== 'closed') return false
+      applyAction(s, { type: 'setSignalMode', signalType: 'entry', stationIdx, dir, mode: 'auto' })
+      applyAction(s, { type: 'setSignalMode', signalType: 'departure', stationIdx, dir, mode: 'auto' })
+      applyAction(s, { type: 'setBlockSignalMode', sectionIdx, boundaryIdx, dir, mode: 'auto' })
+      if (entry.controlMode !== 'auto' || departure.controlMode !== 'auto' || adjacent.controlMode !== 'auto') return false
+    }
+  }
+  return true
+}
+
+function loopSignalProtectionWrapsAround(): boolean {
+  for (const dir of [0, 1] as const) {
+    const s = initGame({ lineId: '4', scenarioId: 'weekday' })
+    const sectionIdx = dir === 0 ? s.stations.length - 1 : 0
+    const boundaryIdx = dir === 0 ? s.geo!.sectionBlocks[sectionIdx] - 2 : 0
+    const refs = closeOverrunSignals(s, { type: 'entry', stationIdx: 0, dir })
+    const previousExists = s.geo!.sectionBlocks[sectionIdx] > 1
+      ? refs.some((ref) => ref.type === 'block' && ref.sectionIdx === sectionIdx && ref.boundaryIdx === boundaryIdx)
+      : refs.some((ref) => ref.type === 'departure' && ref.stationIdx === (dir === 0 ? s.stations.length - 1 : 1))
+    if (refs.length !== 3 || !refs.some((ref) => ref.type === 'departure' && ref.stationIdx === 0) ||
+      !previousExists) return false
+  }
+  return true
+}
+
+function serviceDelaysReduceSatisfaction(): boolean {
+  const setup = () => {
+    const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+    s.eventCooldownUntil = Infinity
+    s.depots.forEach((depot) => { depot.ready = [] })
+    s.trains = []
+    s.stations.forEach((station) => { station.lastArrival = [-1, -1] })
+    s.stats.satisfaction = 80
+    return s
+  }
+  const baseline = setup()
+  const h = sectionHeadwayMin(baseline, 2, 0)
+  baseline.stations[2].lastArrival[0] = baseline.time - (2 * h * 60 - 10) / TIME_SCALE
+  const control = structuredClone(baseline)
+  control.stations[2].lastArrival[0] = -1
+  stepSimulation(baseline, 1)
+  stepSimulation(control, 1)
+  if (Math.abs(baseline.stats.satisfaction - control.stats.satisfaction) > 0.01) return false
+  stepSimulation(baseline, 4)
+  stepSimulation(control, 4)
+  if (!baseline.severeServiceGap || control.stats.satisfaction - baseline.stats.satisfaction < 5) return false
+  const before = baseline.stats.satisfaction
+  stepSimulation(baseline, 10)
+  const ongoingPenalty = before - baseline.stats.satisfaction
+  if (ongoingPenalty < 1 || ongoingPenalty > 2) return false
+
+  // 首班车尚未到达也要计算空档，并使用当前人工设定的发车间隔。
+  const first = setup()
+  first.depots.forEach((depot) => { depot.dispatchStrategy = 'continuous' })
+  first.firstServiceExpectedAt = first.stations.map(() => [first.clock + 3600, first.clock + 3600])
+  first.firstServiceExpectedAt[2][0] = first.clock - (2 * sectionHeadwayMin(first, 2, 0) * 60 + 1)
+  stepSimulation(first, 0.2)
+  if (!first.severeServiceGap || first.stats.satisfaction > 75.1) return false
+
+  const arrival = (delay: number) => {
+    const s = initGame({ lineId: '1', scenarioId: 'weekday' })
+    s.eventCooldownUntil = Infinity
+    s.depots.forEach((depot) => { depot.ready = [] })
+    const train = s.trains[0]
+    s.trains = [train]
+    s.stats.satisfaction = 80
+    Object.assign(train, {
+      dir: 0, state: 'run', depotMovement: null, hold: 'none', emergencyStop: false,
+      toDepot: false, overrideEnabled: false, stopIdx: 1, nextStopIdx: 2,
+      pos: stationStopPosition(s, 2, 0) - 0.1, speed: 0, skip: false,
+    })
+    assignServicePlan(s, train, 1, s.clock - 1000, 'full')
+    train.servicePlan!.arrivals[2] = s.clock - delay
+    s.stations[2].lastArrival[0] = -1
+    stepSimulation(s, 0.1)
+    return s.stats.satisfaction
+  }
+  return arrival(59) - arrival(180) > 0.9
 }
 
 function distantSignalPreviewDoesNotConsumeAuthority(): boolean {
@@ -2888,9 +3065,13 @@ function manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(): boole
   normal.speed = 20
   normal.servicePlan = null
   const satBefore = s.stats.satisfaction
+  const safetyBefore = s.stats.safety
   applyAction(s, { type: 'limitSpeed', trainId: normal.id, vmax: 0 })
   applyAction(s, { type: 'emergencyStop', trainId: emergency.id })
-  if (!emergency.emergencyStop || s.stats.satisfaction >= satBefore) return false
+  if (!emergency.emergencyStop || s.stats.satisfaction >= satBefore ||
+    s.stats.safety !== safetyBefore - EMERGENCY_BRAKE_SAFETY_PENALTY) return false
+  applyAction(s, { type: 'emergencyStop', trainId: emergency.id })
+  if (s.stats.safety !== safetyBefore - EMERGENCY_BRAKE_SAFETY_PENALTY) return false
   stepSimulation(s, 1)
   if (!(emergency.speed > 0 && emergency.speed < normal.speed)) return false
   applyAction(s, { type: 'releaseEmergencyStop', trainId: emergency.id })
@@ -2898,7 +3079,10 @@ function manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(): boole
   for (let i = 0; i < 60 && emergency.speed > 0; i++) stepSimulation(s, 0.2)
   if (emergency.speed !== 0 || emergency.state !== 'held' || !emergency.emergencyStop) return false
   applyAction(s, { type: 'releaseEmergencyStop', trainId: emergency.id })
-  return !emergency.emergencyStop && emergency.state === 'run'
+  if (emergency.emergencyStop || emergency.state !== 'run') return false
+  emergency.pax = 0
+  applyAction(s, { type: 'emergencyStop', trainId: emergency.id })
+  return emergency.emergencyStop && s.stats.safety === safetyBefore - 2 * EMERGENCY_BRAKE_SAFETY_PENALTY
 }
 
 function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
@@ -2934,11 +3118,14 @@ function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
   }
 
   const redCase = setup(false)
+  // 红灯在足够远处时仍按常用制动停车；速度过高、常用制动不足时应转为 EB。
+  redCase.follow.speed = 10
   for (let i = 0; i < 200 && redCase.follow.speed > 0; i++) stepSimulation(redCase.s, 0.2)
   if (redCase.follow.speed !== 0 || redCase.follow.emergencyStop) return false
 
   const greenCase = setup(true)
   const satBefore = greenCase.s.stats.satisfaction
+  const safetyBefore = greenCase.s.stats.safety
   let triggeredWhileMoving = false
   for (let i = 0; i < 200; i++) {
     stepSimulation(greenCase.s, 0.2)
@@ -2950,7 +3137,8 @@ function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
     if (greenCase.follow.emergencyStop && greenCase.follow.speed === 0) break
   }
   if (!triggeredWhileMoving || !greenCase.follow.emergencyStop || greenCase.follow.speed !== 0) return false
-  if (greenCase.follow.state !== 'held' || greenCase.s.stats.satisfaction >= satBefore) return false
+  if (greenCase.follow.state !== 'held' || greenCase.s.stats.satisfaction >= satBefore ||
+    greenCase.s.stats.safety !== safetyBefore - EMERGENCY_BRAKE_SAFETY_PENALTY) return false
   if (greenCase.lead.pos - greenCase.follow.pos < TRAIN_LEN) return false
   greenCase.lead.pos += 1000
   applyAction(greenCase.s, { type: 'releaseEmergencyStop', trainId: greenCase.follow.id })
@@ -3152,6 +3340,10 @@ check(visualSectionDistanceRepeatsBlocks(), '每个闭塞应使用固定显示�
 check(intervalSignalsFollowProtectedBlocks(), '每个内部闭塞边界应有独立双向区间信号并支持人工控制')
 check(intervalRedStopsAtItsOwnLamp(), '区间红灯应只受下一闭塞控制，并让正反向列车停在本架信号前')
 check(highSpeedTrainBrakesForDistantRedSignals(), '机场线高速列车在两方向提前为区间、占用、入站和过站出站红灯制动，平稳停在信号前')
+check(suddenRedSignalUsesEmergencyBraking(), '突发红灯触发紧急制动，刹不住时按实际速度越灯并防护相邻信号，可手动逐个恢复')
+check(stationSignalOverrunsProtectAdjacentSignals(), '双方向越过进、出站红灯后防护同向相邻信号并允许手动恢复')
+check(loopSignalProtectionWrapsAround(), '环线起点的越灯防护跨越线路起点查找前后信号')
+check(serviceDelaysReduceSatisfaction(), '晚到超过一分钟扣满意度，超两倍间隔无车时持续大幅扣分')
 check(distantSignalPreviewDoesNotConsumeAuthority(), '预看远处区间信号时不提前占用闭塞或消耗开放一次授权')
 check(highSpeedTrainPreviewsSignalBeyondPassedStation(), '机场线高速跳站车可提前为下一区间红灯制动')
 check(distantPassDoesNotPrematurelyReserveDeparture(), '远处过站车预看出站信号时不提前占用自动进路或开放一次授权')

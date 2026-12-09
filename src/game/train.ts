@@ -11,11 +11,13 @@ import {
   entrySignalAspectForTrain,
   movementSignalLimit,
   previewDepartureSignalAspect,
+  redSignalsCrossed,
   requestDepartureSignal,
+  signalRefKey,
   stationSignalLimit,
 } from './signals'
 import { BRAKE_DECEL, reachedStoppingPoint, speedTowardLimit, stationBrakeSpeed } from './trainMotion'
-import type { Dir, GameState, LogEntry, TrainState } from './types'
+import type { Dir, GameState, LogEntry, SignalRef, TrainState } from './types'
 
 export interface TrainOperations {
   arrive: (train: TrainState) => void
@@ -25,7 +27,8 @@ export interface TrainOperations {
   enterDepot: (train: TrainState) => void
   shouldPassStation: (train: TrainState) => boolean
   zoneLimitAt: (pos: number) => number | null
-  triggerEmergencyStop: (train: TrainState, aheadTrainNum?: number) => void
+  triggerEmergencyStop: (train: TrainState, aheadTrainNum?: number, signalRisk?: boolean) => void
+  signalOverrun: (train: TrainState, signal: SignalRef) => void
   addLog: (text: string, kind: LogEntry['kind']) => void
 }
 
@@ -273,12 +276,21 @@ export function stepTrain(
       const nonAheadVmax = Math.max(0, vmax)
 
       if (blockSignal.speedLimit !== null) vmax = Math.min(vmax, blockSignal.speedLimit)
+      const minRedStop = Math.min(
+        departureStopDistance ?? Infinity,
+        entryStopDistance ?? Infinity,
+        blockSignal.signalStopDistance ?? Infinity,
+      )
+      // 突然转红时，常用制动已不足以停在信号前则立即施加紧急制动。
+      const normalStoppingDistance = train.speed * train.speed * TRAIN_MOVE_SCALE / (2 * DECEL)
+      const nextNormalSpeed = Math.max(0, train.speed - DECEL * dt)
+      const nextNormalStep = nextNormalSpeed * dt * TRAIN_MOVE_SCALE
+      if (!train.emergencyStop && train.speed > 1e-6 &&
+        (normalStoppingDistance > minRedStop + train.speed * dt * TRAIN_MOVE_SCALE / 2 + 1 ||
+          (nextNormalSpeed > 1e-6 && nextNormalStep > minRedStop))) {
+        operations.triggerEmergencyStop(train, undefined, true)
+      }
       if (!train.emergencyStop && blockSignal.separationSpeedLimit !== null && blockSignal.separationStopDistance !== null) {
-        const minRedStop = Math.min(
-          departureStopDistance ?? Infinity,
-          entryStopDistance ?? Infinity,
-          blockSignal.signalStopDistance ?? Infinity,
-        )
         const aheadStop = blockSignal.separationStopDistance
         const aheadLimit = blockSignal.separationSpeedLimit
         const closingStep = train.speed * dt * TRAIN_MOVE_SCALE
@@ -322,6 +334,7 @@ export function stepTrain(
 
       const step = train.speed * dt * TRAIN_MOVE_SCALE
       const advancePosition = (delta: number) => {
+        const crossed = train.emergencyStop ? redSignalsCrossed(s, train, delta) : []
         if (s.line!.loop) {
           if (depotMovement) {
             train.pos += (target >= train.pos ? 1 : -1) * delta
@@ -332,6 +345,13 @@ export function stepTrain(
           }
         } else {
           train.pos += (train.dir === 0 ? 1 : -1) * delta
+        }
+        for (const signal of crossed) {
+          const key = signalRefKey(signal)
+          if (train.emergencyPassedSignals?.includes(key)) continue
+          const passed = train.emergencyPassedSignals ?? (train.emergencyPassedSignals = [])
+          passed.push(key)
+          operations.signalOverrun(train, signal)
         }
       }
       const finishStopHold = (fallbackNote: string) => {
@@ -345,25 +365,25 @@ export function stepTrain(
           train.statusNote = fallbackNote
         }
       }
-      if (departureStopDistance !== null && step >= departureStopDistance) {
+      if (!train.emergencyStop && departureStopDistance !== null && step >= departureStopDistance) {
         advancePosition(Math.max(0, departureStopDistance))
         finishStopHold('过站信号红灯，停车等待')
         return
       }
-      // 制动曲线负责平滑减速，硬边界保证高倍率位移下车头也绝不会跨过红灯。
-      if (entryStopDistance !== null && step >= entryStopDistance) {
+      // 常用制动仍保留停车余量；紧急制动则继续按实际速度移动。
+      if (!train.emergencyStop && entryStopDistance !== null && step >= entryStopDistance) {
         advancePosition(Math.max(0, entryStopDistance))
         finishStopHold('入站信号红灯，停车等待')
         return
       }
-      // The braking curve is the normal control path. The hard boundary clamp is
-      // the final interlocking guarantee when a block turns red during braking.
+      // 紧急制动可越过信号，但仍保留前车车距的硬边界。
+      const blockStopDistance = train.emergencyStop ? blockSignal.separationStopDistance : blockSignal.stopDistance
       if (
-        blockSignal.stopDistance !== null &&
-        blockSignal.stopDistance < distance - 0.01 &&
-        step >= blockSignal.stopDistance
+        blockStopDistance !== null &&
+        blockStopDistance < distance - 0.01 &&
+        step >= blockStopDistance
       ) {
-        advancePosition(blockSignal.stopDistance)
+        advancePosition(blockStopDistance)
         finishStopHold('前方闭塞红灯停车')
         return
       }
@@ -381,13 +401,8 @@ export function stepTrain(
           finishStopHold('紧急停车，待解除')
           return
         }
-        if (atTerminus && step >= distance) {
-          train.pos = target
-          finishStopHold('紧急停车，待解除')
-          return
-        }
         advancePosition(step)
-        if (!depotMovement && step >= distance) operations.advanceEmergencyPass(train)
+        if (!depotMovement && !atTerminus && step >= distance) operations.advanceEmergencyPass(train)
         return
       }
       if (reachedStoppingPoint(distance, step, train.speed)) {
