@@ -26,6 +26,8 @@ export const ALIGHT_HUB = 0.45
 export const SAFETY_GAP = 240
 export const BLOCK_LEN = 800
 export const TRAIN_LEN = 140
+// 目视前车的最远距离，从本车车头到前车车尾计算；信号预告不受此限制。
+export const VISUAL_TRAIN_SIGHT_DISTANCE = 1300
 export const DEPOT_APPROACH = 240
 // 折返作业时长（游戏秒）：清客、道岔进路、存放线换端。出线后的站台停站另计。
 export const TURNBACK_CLEAR_SECONDS = 20

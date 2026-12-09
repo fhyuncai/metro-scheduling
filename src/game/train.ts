@@ -273,8 +273,6 @@ export function stepTrain(
         const zoneLimit = operations.zoneLimitAt(train.pos)
         if (zoneLimit !== null) vmax = Math.min(vmax, zoneLimit)
       }
-      const nonAheadVmax = Math.max(0, vmax)
-
       if (blockSignal.speedLimit !== null) vmax = Math.min(vmax, blockSignal.speedLimit)
       const minRedStop = Math.min(
         departureStopDistance ?? Infinity,
@@ -292,15 +290,13 @@ export function stepTrain(
       }
       if (!train.emergencyStop && blockSignal.separationSpeedLimit !== null && blockSignal.separationStopDistance !== null) {
         const aheadStop = blockSignal.separationStopDistance
-        const aheadLimit = blockSignal.separationSpeedLimit
         const aheadSpeed = blockSignal.aheadTrainSpeed ?? 0
         const relativeSpeed = Math.max(0, train.speed - aheadSpeed)
         const normalStoppingDistance = relativeSpeed * relativeSpeed * TRAIN_MOVE_SCALE / (2 * DECEL)
         const nextClosingStep = Math.max(0, train.speed - DECEL * dt - aheadSpeed) * dt * TRAIN_MOVE_SCALE
         if (
           minRedStop > aheadStop &&
-          aheadLimit < nonAheadVmax &&
-          relativeSpeed > 0.2 &&
+          relativeSpeed > 1e-6 &&
           (normalStoppingDistance > aheadStop + relativeSpeed * dt * TRAIN_MOVE_SCALE / 2 + 1 || nextClosingStep > aheadStop)
         ) {
           operations.triggerEmergencyStop(train, blockSignal.aheadTrainNum ?? undefined)

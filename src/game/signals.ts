@@ -5,6 +5,7 @@ import {
   TRACK_TRAIN_PX,
   TRAIN_LEN,
   TRAIN_MOVE_SCALE,
+  VISUAL_TRAIN_SIGHT_DISTANCE,
 } from './constants'
 import {
   blockSignalStopOffset,
@@ -740,8 +741,10 @@ export function movementSignalLimit(
     }
   }
 
-  if (nearestTrainDistance < Infinity) {
-    const clearance = Math.max(TRAIN_LEN + 2, trainDisplayClearance(s, aheadTrain!.pos, train.dir))
+  // 前车车尾尚未进入目视范围时，司机只响应车载信号，不按前车预减速。
+  const visibleAhead = nearestTrainDistance <= TRAIN_LEN + VISUAL_TRAIN_SIGHT_DISTANCE ? aheadTrain : null
+  if (visibleAhead) {
+    const clearance = Math.max(TRAIN_LEN + 2, trainDisplayClearance(s, visibleAhead.pos, train.dir))
     separationStopDistance = Math.max(0, nearestTrainDistance - clearance)
     separationSpeedLimit = stopLimit(separationStopDistance, dt, decel)
     if (stopDistance === null || separationStopDistance < stopDistance) {
@@ -757,8 +760,8 @@ export function movementSignalLimit(
     signalStopDistance,
     separationSpeedLimit,
     separationStopDistance,
-    aheadTrainNum: aheadTrain?.num ?? null,
-    aheadTrainSpeed: aheadTrain?.speed ?? null,
+    aheadTrainNum: visibleAhead?.num ?? null,
+    aheadTrainSpeed: visibleAhead?.speed ?? null,
   }
 }
 

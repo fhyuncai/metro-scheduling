@@ -16,6 +16,7 @@ import {
   TIME_SCALE,
   TRAIN_MOVE_SCALE,
   TRAIN_LEN,
+  VISUAL_TRAIN_SIGHT_DISTANCE,
   TRACK_SECTION_PX,
   TRACK_SIGNAL_PX,
   TRACK_STATION_PX,
@@ -3158,6 +3159,100 @@ function aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(): boolean {
   return !greenCase.follow.emergencyStop && greenCase.follow.state === 'run'
 }
 
+function visualTrainDetectionHasFiniteRange(): boolean {
+  for (const lineId of ['airport', '4']) {
+    for (const dir of [0, 1] as const) {
+      for (const dt of [0.1, 0.2]) {
+        const s = initGame({ lineId, scenarioId: 'weekday' })
+        s.eventCooldownUntil = Infinity
+        s.depots.forEach((depot) => { depot.ready = [] })
+        const follow = s.trains[0]
+        const lead = structuredClone(follow)
+        lead.id = `${follow.id}-ahead`
+        lead.num += 100
+        s.trains = [lead, follow]
+        const sign = dir === 0 ? 1 : -1
+        const pos = s.line!.loop ? (dir === 0 ? s.geo!.total - 100 : 100) : s.geo!.km[1] + 8 * BLOCK_LEN
+        const positionAhead = (distance: number) => {
+          const target = follow.pos + sign * distance
+          return s.line!.loop ? ((target % s.geo!.total) + s.geo!.total) % s.geo!.total : target
+        }
+        Object.assign(follow, {
+          dir, pos, speed: 160 / 3.6, state: 'run', depotMovement: null, hold: 'none',
+          emergencyStop: false, overrideEnabled: true, overrideSignals: true, overrideSpeed: 160 / 3.6,
+          toDepot: false, stopIdx: s.line!.loop ? (dir === 0 ? s.stations.length - 1 : 0) : (dir === 0 ? 1 : 2),
+          nextStopIdx: s.line!.loop ? (dir === 0 ? 0 : s.stations.length - 1) : (dir === 0 ? 2 : 1),
+          servicePlan: null, skip: true,
+        })
+        Object.assign(lead, {
+          dir, speed: 0, state: 'held', depotMovement: null, hold: 'now', heldUntil: Infinity,
+          emergencyStop: false, servicePlan: null,
+        })
+        const sightThreshold = TRAIN_LEN + VISUAL_TRAIN_SIGHT_DISTANCE
+        lead.pos = positionAhead(sightThreshold + 1)
+        const outside = movementSignalLimit(s, follow, dt, BRAKE_DECEL, true)
+        if (outside.separationSpeedLimit !== null || outside.separationStopDistance !== null || outside.aheadTrainNum !== null) return false
+        lead.pos = positionAhead(sightThreshold)
+        const boundary = movementSignalLimit(s, follow, dt, BRAKE_DECEL, true)
+        if (boundary.separationSpeedLimit === null || boundary.aheadTrainNum !== lead.num) return false
+        lead.pos = positionAhead(sightThreshold + 1)
+        const beforeSpeed = follow.speed
+        stepSimulation(s, dt)
+        if (follow.emergencyStop || Math.abs(follow.speed - beforeSpeed) > 1e-6) return false
+
+        // 进入目视距离后，如常用制动无法及时停车，立即按 EB 减速并扣分。
+        // 本步从范围外进入范围，前车位置保持不变。
+        const inside = movementSignalLimit(s, follow, dt, BRAKE_DECEL, true)
+        if (inside.separationSpeedLimit === null || inside.aheadTrainNum !== lead.num) return false
+        const safety = s.stats.safety
+        stepSimulation(s, dt)
+        if (!follow.emergencyStop || Math.abs(follow.speed - (beforeSpeed - EMERGENCY_DECEL * dt)) > 0.01 ||
+          s.stats.safety !== safety - EMERGENCY_BRAKE_SAFETY_PENALTY) return false
+        for (let i = 0; i < 200 && follow.speed > 0; i++) {
+          const previousSpeed = follow.speed
+          stepSimulation(s, dt)
+          if (previousSpeed - follow.speed > EMERGENCY_DECEL * dt + 0.02) return false
+          let distance = sign * (lead.pos - follow.pos)
+          if (s.line!.loop) distance = ((distance % s.geo!.total) + s.geo!.total) % s.geo!.total
+          if (distance < trainDisplayClearance(s, lead.pos, dir) - 0.01) return false
+        }
+        if (follow.speed !== 0 || follow.state !== 'held') return false
+
+        // 已设置的低目标速度不会让仍以高速行驶的列车错过 EB。
+        follow.emergencyStop = false
+        follow.state = 'run'
+        follow.speed = 160 / 3.6
+        follow.overrideSpeed = 10 / 3.6
+        follow.pos = pos
+        lead.pos = positionAhead(sightThreshold - 1)
+        stepSimulation(s, dt)
+        if (!follow.emergencyStop) return false
+
+        // 相同目视距离下较低速度可常用制动，不应误触发 EB。
+        follow.emergencyStop = false
+        follow.state = 'run'
+        follow.speed = 20
+        follow.overrideSpeed = 160 / 3.6
+        follow.pos = pos
+        lead.pos = positionAhead(sightThreshold - 1)
+        stepSimulation(s, dt)
+        if (follow.emergencyStop) return false
+
+        // 在目视范围内、但常用制动距离足够时，应平稳减速而不是触发 EB。
+        follow.pos = pos
+        lead.pos = positionAhead(sightThreshold - 100)
+        const normalLimit = movementSignalLimit(s, follow, dt, BRAKE_DECEL, true)
+        if (normalLimit.separationStopDistance === null) return false
+        follow.speed = Math.sqrt(2 * DECEL * normalLimit.separationStopDistance / TRAIN_MOVE_SCALE) - 0.05
+        const normalSpeed = follow.speed
+        stepSimulation(s, dt)
+        if (follow.emergencyStop || follow.speed >= normalSpeed || normalSpeed - follow.speed > DECEL * dt + 0.01) return false
+      }
+    }
+  }
+  return true
+}
+
 // 独立按线路图绘制规则计算位置，检查停车距离在屏幕上也不重叠。
 function displayPosition(s: GameState, pos: number): number {
   const normalized = s.line!.loop ? ((pos % s.geo!.total) + s.geo!.total) % s.geo!.total : pos
@@ -3424,6 +3519,7 @@ check(directionCruiseDefaultsAndChangesSpeed(), '上行或下行运行速度默�
 check(heldBetweenStationsReturnsCleanlyAtClosing(), '区间故障或扣停列车在收班下线时应继续向前清客回库，不得在区间原地停靠锁死后车')
 check(manualEmergencyStopBrakesFastLocksReleaseAndLowersSatisfaction(), '手动紧急停车应以最大减速度制动并降低乘客体验，完全停稳后才可解除')
 check(aheadTrainRiskTriggersEmergencyStopOnlyOnNonRedSignal(), '绿灯目视发现前车风险时应触发紧急停车，信号红灯常规停车不应触发')
+check(visualTrainDetectionHasFiniteRange(), '双方向及环线仅在目视范围内按前车减速，常用制动不足时触发 EB')
 check(displayClearanceMatchesTrackGeometry(), '跟车间隙与各线路图上实际绘制尺寸和闭塞边界一致')
 check(emergencyReleaseCanApproachWithoutOverlap(), '解除紧急制动后可接近前车，并按线路图尺寸保留间隙停车')
 check(sectionalPlansSurvivePeakChanges(), '车不够时折返点以内间隔短于全程配车，已发出班次在间隔变化后仍按原计划评价')
